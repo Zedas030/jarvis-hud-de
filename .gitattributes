@@ -1,0 +1,5 @@
+# Shell scripts and unit files run on Linux: never CRLF, whatever core.autocrlf says
+*.sh text eol=lf
+deploy/* text eol=lf
+*.bat text eol=crlf
+*.ps1 text eol=crlf

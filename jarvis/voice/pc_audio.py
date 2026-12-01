@@ -11,10 +11,15 @@ of the engine speaks — and a moment after — are skipped (own()).
   own(on)     the engine starts or stops speaking on this PC
 
 JARVIS_PC_AUDIO=0 switches it off; no pycaw or not Windows: playing() is always False.
+
+On the server (JARVIS_PC=remote) the sampler runs in the PC agent, which reports playing() once a
+second with its state (pc_link.state); own() is passed on to it.
 """
 import os
 import threading
 import time
+
+import pc_link
 
 ON = os.environ.get("JARVIS_PC_AUDIO", "1").strip().lower() not in ("0", "off", "aus", "false", "no", "nein")
 PEAK = float(os.environ.get("JARVIS_PC_AUDIO_PEAK", "0.02"))      # quieter than this is silence
@@ -31,6 +36,14 @@ _STATE = {"samples": [], "own": 0, "own_end": 0.0, "started": False, "error": ""
 
 
 def own(on):
+    if pc_link.REMOTE:
+        pc_link.notify("pc_audio.own", bool(on))
+        return
+    _own(on)
+
+
+@pc_link.on_pc("pc_audio.own", offline=None)
+def _own(on):
     with _LOCK:
         _STATE["own"] = max(0, _STATE["own"] + (1 if on else -1))
         if not on:
@@ -53,6 +66,8 @@ def add_sample(loud, now=None):
 def playing(now=None):
     if not ON:
         return False
+    if pc_link.REMOTE or pc_link.OFF:
+        return bool(pc_link.state("pc_audio", False))
     _start()
     now = time.time() if now is None else now
     with _LOCK:

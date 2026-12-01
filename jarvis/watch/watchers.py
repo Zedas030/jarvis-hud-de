@@ -2,7 +2,8 @@
 Proactive notices — Jarvis speaks up by himself. Plain rules, 0 tokens.
 
   appliances   "Die Waschmaschine ist fertig" — from a power sensor in Home
-               Assistant (config/home.json → "appliances", see the example).
+               Assistant (config/home.json → "appliances", see the example). With
+               "in_ha": true, HA detects the end and fires `jarvis_geraet_fertig`.
   calendar     "In 15 Minuten: Zahnarzt" (JARVIS_EVENT_LEAD_MIN, 0 = off); with a place
                in the appointment: "Zeit loszufahren" from the driving time (commute.py)
   parcels      "Heute kommt ein Paket von …" from shipping mails (parcels.py)
@@ -66,12 +67,35 @@ def _num(v):
 
 
 # ── appliances ───────────────────────────────────────────────
+def _done_text(a):
+    name = a.get("name") or "Gerät"
+    article = a.get("article") or ("die " if name.lower().endswith("maschine") else "")
+    return a.get("say") or f"Sir, {article}{name} ist fertig."
+
+
+def appliance_done(data):
+    """Home Assistant saw a machine finish (event `jarvis_geraet_fertig` {name}, automation
+    "Jarvis: Gerät fertig melden"). HA does the detection because it runs around the clock and keeps
+    the "running" flag across restarts; Jarvis only says it. The text is built here from home.json —
+    an unknown name is ignored, so the event can never make Jarvis say something else."""
+    name = str((data or {}).get("name") or "").strip().casefold()
+    test = str((data or {}).get("test") or "").strip().lower() == "true"     # a simulated run in HA
+    for a in profile.ha("appliances", []) or []:
+        if (a.get("name") or "").strip().casefold() == name and name:
+            text = _done_text(a) + (" Das war nur ein Test." if test else "")
+            return events.publish("say", text, kind="appliance", key=f"appliance:{name}{':test' if test else ''}")
+    return None
+
+
 def appliances(states, now=None):
     """A machine counts as running above on_w for run_min minutes, and as done
-    below off_w for off_min minutes after that (the drum pauses mid-cycle)."""
+    below off_w for off_min minutes after that (the drum pauses mid-cycle).
+    Entries with "in_ha": true are detected by Home Assistant instead (appliance_done)."""
     now = now or time.time()
     by = {s["entity_id"]: s["state"] for s in states}
     for a in profile.ha("appliances", []) or []:
+        if a.get("in_ha"):
+            continue
         name, watts = a.get("name") or "Gerät", _num(by.get(a.get("power", "")))
         if watts is None:
             continue
@@ -88,8 +112,7 @@ def appliances(states, now=None):
             st["since"] = now
         elif now - st["since"] >= float(a.get("off_min", 3)) * 60:
             st.update(running=False, high=None, since=now)
-            article = a.get("article") or ("die " if name.lower().endswith("maschine") else "")
-            events.publish("say", a.get("say") or f"Sir, {article}{name} ist fertig.", kind="appliance")
+            events.publish("say", _done_text(a), kind="appliance")
 
 
 # ── calendar ─────────────────────────────────────────────────

@@ -24,6 +24,7 @@ models/
 .jarvis-mcp*.json
 logs/
 vault/Papierkorb/
+vault/Daten/
 hoerprobe_*.wav
 .env.*
 !.env.example
@@ -39,6 +40,7 @@ config/apps.json
 config/devices.json
 config/homelab.json
 config/spotify_token.json
+config/spotify_connect_token.json
 
 # vault backups and exports (memory_tools.py)
 backups/
@@ -48,3 +50,11 @@ config/learned.history.jsonl
 
 # wake word runtime and models for the iPad (scripts/fetch_wakeword.py)
 ui/vendor/
+
+# old autostart shortcut, moved aside by scripts/install-pc-agent.ps1
+Jarvis.lnk.alt
+
+# Syncthing markers in the vault (server <-> PC sync)
+vault/.stfolder/
+vault/.stignore
+vault/*.lock

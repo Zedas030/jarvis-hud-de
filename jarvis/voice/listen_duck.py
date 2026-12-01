@@ -13,16 +13,28 @@ When the satellite stops listening, the room stays quiet until Jarvis has answer
 own music), then everything goes back to exactly where it was; at the latest after MAX_S. Only satellites in one of the rooms WHERE duck
 (their Home Assistant area, or the word in their entity id) — the PC and the TV are in the living room.
 
+Other rooms have their own speakers (Nutzer, 22.11.2026: the bedroom, where the ReSpeaker listens next to the
+Sonos): PLAYERS names the Home Assistant media players of a room. One that is playing goes down to DUCK_PLAYER
+while a satellite of that room listens and comes back afterwards — unless he turned the knob meanwhile.
+A TV with Fire OS (the bedroom TV, not a media player with a volume in HA) is reached over ADB instead:
+TVS names its address per room; its music volume goes to DUCK_TV of itself, the same way back.
+
   JARVIS_LISTEN_DUCK          1 (default) / 0 = off
   JARVIS_LISTEN_DUCK_PC       0.1 = factor for the PC's sound sessions, 0 = leave the PC alone
   JARVIS_LISTEN_DUCK_WHERE    wohnzimmer (comma list: the satellite's area in Home Assistant, or part of its entity id)
   JARVIS_LISTEN_DUCK_MAX_S    60
+  JARVIS_LISTEN_DUCK_PLAYERS  room=media_player.x, comma list (several per room: repeat the room); empty = none
+  JARVIS_LISTEN_DUCK_PLAYER   0.08 = volume level such a player is turned down to
+  JARVIS_LISTEN_DUCK_TVS      room=host:5555, comma list: Fire TVs with ADB debugging on; empty = none
+  JARVIS_LISTEN_DUCK_TV       0.1 = factor for such a TV's volume
+  JARVIS_ADB                  adb.exe (empty = from PATH)
   JARVIS_SOUNDBAR_HOST        e.g. 10.0.0.184; empty = no soundbar
   JARVIS_LISTEN_DUCK_STATE    logs/listen_duck.json — what is turned down right now, so a Jarvis that
                               restarts in between (code change, crash) puts it back on the next start
 """
 import os
 import queue
+import re
 import threading
 import time
 import urllib.parse
@@ -32,6 +44,7 @@ import json
 import pathlib
 
 import jarvis_log
+import pc_link
 
 log = jarvis_log.get(__name__)
 
@@ -43,6 +56,36 @@ GRACE_S = 1.5        # after the satellite stops listening, before asking whethe
 QUIET_S = 0.8        # Jarvis silent this long -> the answer is over
 POLL_S = 0.25
 SOUNDBAR = os.environ.get("JARVIS_SOUNDBAR_HOST", "").strip()
+DUCK_PLAYER = max(0.0, min(1.0, float(os.environ.get("JARVIS_LISTEN_DUCK_PLAYER", "0.08") or 0)))
+KNOB = 0.02          # further than this from DUCK_PLAYER afterwards: he turned it himself
+
+
+def _players_cfg(text):
+    out = {}
+    for part in (text or "").split(","):
+        room, _, eid = part.strip().partition("=")
+        room, eid = room.strip().lower(), eid.strip()
+        if room and re.fullmatch(r"media_player\.[a-z0-9_]+", eid):
+            out.setdefault(room, []).append(eid)
+    return out
+
+
+PLAYERS = _players_cfg(os.environ.get("JARVIS_LISTEN_DUCK_PLAYERS", ""))
+DUCK_TV = max(0.0, min(1.0, float(os.environ.get("JARVIS_LISTEN_DUCK_TV", "0.1") or 0)))
+ADB = os.environ.get("JARVIS_ADB", "").strip()
+
+
+def _tvs_cfg(text):
+    out = {}
+    for part in (text or "").split(","):
+        room, _, host = part.strip().partition("=")
+        room, host = room.strip().lower(), host.strip()
+        if room and re.fullmatch(r"[A-Za-z0-9.\-]+(:\d{1,5})?", host):
+            out.setdefault(room, []).append(host if ":" in host else host + ":5555")
+    return out
+
+
+TVS = _tvs_cfg(os.environ.get("JARVIS_LISTEN_DUCK_TVS", ""))
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 STATE_FILE = pathlib.Path(os.environ.get("JARVIS_LISTEN_DUCK_STATE", ROOT / "logs" / "listen_duck.json"))
 # Jarvis' own voice and system sounds are not the room's media
@@ -50,7 +93,7 @@ IGNORE = {p.strip().lower() for p in os.environ.get("JARVIS_PC_AUDIO_IGNORE", "p
           if p.strip()}
 
 _LOCK = threading.Lock()
-_STATE = {"who": set(), "pc": {}, "bar_muted": False, "timer": None, "cycle": 0}
+_STATE = {"who": set(), "pc": {}, "bar_muted": False, "players": {}, "tvs": {}, "timer": None, "cycle": 0}
 
 
 _AREA = {}               # satellite -> (asked at, its Home Assistant area in lower case)
@@ -76,16 +119,33 @@ def _area(satellite):
     return area
 
 
-def applies(satellite):
-    # 20.11.2026: the re-flashed Voice PE came back as assist_satellite.home_assistant_voice_0ae557_… — no
+def _in(satellite, rooms):
+    """Which of these rooms the satellite stands in: by its entity id, else by its area in HA."""
+    # 20.11.2026: the re-flashed Voice PE came back as assist_satellite.home_assistant_voice_a1b2c3_… — no
     # room in its id any more, and nothing was turned down all evening. Its area in HA says where it stands.
-    if not ENABLED or not satellite:
-        return False
+    if not ENABLED or not satellite or not rooms:
+        return []
     sat = satellite.lower()
-    if any(w in sat for w in WHERE):
-        return True
-    area = _area(satellite)
-    return bool(area) and any(w in area for w in WHERE)
+    hit = [w for w in rooms if w in sat]
+    if not hit:
+        area = _area(satellite)
+        hit = [w for w in rooms if area and w in area]
+    return hit
+
+
+def applies(satellite):
+    """A satellite in a room of the PC and the soundbar."""
+    return bool(_in(satellite, WHERE))
+
+
+def players_for(satellite):
+    """The Home Assistant media players of the satellite's room."""
+    return [eid for room in _in(satellite, list(PLAYERS)) for eid in PLAYERS[room]]
+
+
+def tvs_for(satellite):
+    """The Fire TVs (ADB addresses) of the satellite's room."""
+    return [host for room in _in(satellite, list(TVS)) for host in TVS[room]]
 
 
 # ---- the PC: per-app volume (pycaw), so his master volume is never touched
@@ -106,18 +166,43 @@ def _pc_sessions():
     return out
 
 
+# The two steps that touch the PC's sound sessions carry everything they need, so on the server
+# (JARVIS_PC=remote) they run in the PC agent while the bookkeeping (_STATE, the state file) stays here.
+
+@pc_link.on_pc("listen_duck.sessions_down", offline=lambda *a, **k: {}, timeout=5)
+def _sessions_down(already, factor, ignore):
+    """Turn every session down that is not in `already`; -> {session key: volume before}."""
+    done = {}
+    known = {int(k) for k in already}
+    for key, name, get, put in _pc_sessions():
+        if not name or name in ignore or key in known:
+            continue
+        was = get()
+        done[key] = was
+        put(was * factor)
+    return done
+
+
+@pc_link.on_pc("listen_duck.sessions_up", timeout=5)      # Offline is raised: _pc_up keeps the volumes then
+def _sessions_up(back):
+    back = {int(k): float(v) for k, v in back.items()}
+    for key, _name, _get, put in _pc_sessions():
+        if key in back:
+            put(back[key])
+
+
 def _pc_down():
     if not DUCK_PC or DUCK_PC >= 1:
         return 0
-    n = 0
-    for key, name, get, put in _pc_sessions():
-        if not name or name in IGNORE or key in _STATE["pc"]:
-            continue
-        was = get()
-        _STATE["pc"][key] = was
-        put(was * DUCK_PC)
-        n += 1
-    return n
+    done = _sessions_down(list(_STATE["pc"]), DUCK_PC, sorted(IGNORE)) or {}
+    _STATE["pc"].update({int(k): float(v) for k, v in done.items()})
+    return len(done)
+
+
+# Volumes the PC could not take back (asleep, or the agent not reconnected yet after a server restart):
+# kept here and in the state file, put back as soon as the agent is there again. Before 25.11.2026 they
+# were dropped, and Opera/YouTube stayed at 10 %.
+_PC_LATER = {}
 
 
 def _pc_up():
@@ -125,9 +210,32 @@ def _pc_up():
     _STATE["pc"] = {}
     if not back:
         return
-    for key, _name, _get, put in _pc_sessions():
-        if key in back:
-            put(back[key])
+    try:
+        _sessions_up(back)
+    except (pc_link.Offline, pc_link.Failed) as e:
+        _PC_LATER.update(back)
+        log.info("PC nicht erreichbar (%s): %d Lautstärken kommen zurück, sobald er wieder da ist", str(e)[:60],
+                 len(back))
+
+
+def _pc_later():
+    """pc_link.ON_CONNECT: the agent is back — the volumes it missed go back now."""
+    if not _PC_LATER:
+        return
+    back = dict(_PC_LATER)
+    try:
+        _sessions_up(back)
+    except (pc_link.Offline, pc_link.Failed) as e:
+        log.info("PC-Lautstärken noch offen: %s", str(e)[:80])
+        return
+    for k in back:
+        _PC_LATER.pop(k, None)
+    _save()
+    log.info("PC wieder da: %d Lautstärken zurückgestellt", len(back))
+
+
+if pc_link.REMOTE and _pc_later not in pc_link.ON_CONNECT:
+    pc_link.ON_CONNECT.append(_pc_later)
 
 
 # ---- the soundbar: Samsung multiroom API (HW-J8500), the TV plays through it
@@ -156,13 +264,141 @@ def _bar_up():
         _bar("SetMute", ("mute", "off"))
 
 
+# ---- a room's speakers in Home Assistant (the bedroom Sonos)
+
+def _ha(path, body=None):
+    import jarvis_mcp as j
+    req = urllib.request.Request(
+        j.HA_URL + path, method="POST" if body is not None else "GET",
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"Authorization": f"Bearer {j.HA_TOKEN}", "content-type": "application/json"})
+    with urllib.request.urlopen(req, timeout=3) as r:
+        return json.loads(r.read() or b"null")
+
+
+def _player(eid):
+    """-> (state, volume level or None)."""
+    st = _ha(f"/api/states/{eid}") or {}
+    vol = (st.get("attributes") or {}).get("volume_level")
+    return st.get("state"), (float(vol) if isinstance(vol, (int, float)) else None)
+
+
+def _player_set(eid, vol):
+    _ha("/api/services/media_player/volume_set", {"entity_id": eid, "volume_level": vol})
+
+
+def _held_elsewhere(eid):
+    # a HUD session (iPad on the Sonos) already holds this speaker down and will put it back itself
+    try:
+        import sonos
+        return eid in sonos._HELD
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _players_down(eids):
+    done = []
+    for eid in eids:
+        if eid in _STATE["players"] or _held_elsewhere(eid):
+            continue
+        try:
+            state, vol = _player(eid)
+            if state != "playing" or vol is None or vol <= DUCK_PLAYER + KNOB:
+                continue                 # silent, or quiet enough already
+            _player_set(eid, DUCK_PLAYER)
+            _STATE["players"][eid] = vol
+            done.append(eid)
+        except Exception as e:  # noqa: BLE001 — HA or the speaker not answering: the others still go down
+            log.debug("%s: %s", eid, str(e)[:120])
+    return done
+
+
+def _players_up():
+    back = _STATE["players"]
+    _STATE["players"] = {}
+    for eid, was in back.items():
+        try:
+            _state, vol = _player(eid)
+            if vol is not None and abs(vol - DUCK_PLAYER) > KNOB:
+                continue                 # turned by hand meanwhile: that is the volume wanted now
+            _player_set(eid, was)
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s zurück: %s", eid, str(e)[:120])
+
+
+# ---- a Fire TV over ADB (the bedroom TV: in HA only as an Alexa device, without a volume)
+
+def _adb(host, script, timeout=4):
+    import shutil
+    import subprocess
+    import hostos
+    exe = ADB or shutil.which("adb") or "adb"
+    run = lambda *a: subprocess.run([exe, *a], capture_output=True, text=True, timeout=timeout, **hostos.QUIET)
+    r = run("-s", host, "shell", script)
+    if r.returncode != 0 and ("not found" in r.stderr or "offline" in r.stderr):
+        run("connect", host)             # the TV slept or adb restarted: connect once, then again
+        r = run("-s", host, "shell", script)
+    if r.returncode != 0:
+        raise OSError((r.stderr or r.stdout).strip()[:120] or f"adb {r.returncode}")
+    return r.stdout
+
+
+_TV_READ = "dumpsys power | grep -m1 mWakefulness=; dumpsys audio | grep -A6 '^- STREAM_MUSIC:'"
+
+
+def _tv(host):
+    """-> (awake, music volume or None)."""
+    out = _adb(host, _TV_READ)
+    m = re.search(r"streamVolume:(\d+)", out)
+    # "Dreaming" is the screensaver: the TV is on and may still play music
+    return bool(re.search(r"mWakefulness=(Awake|Dreaming)", out)), (int(m.group(1)) if m else None)
+
+
+def _tv_set(host, vol):
+    _adb(host, f"cmd media_session volume --stream 3 --set {int(vol)} >/dev/null 2>&1")
+
+
+def _tvs_down(hosts):
+    done = []
+    for host in hosts:
+        if host in _STATE["tvs"] or not DUCK_TV or DUCK_TV >= 1:
+            continue
+        try:
+            awake, vol = _tv(host)
+            low = max(1, round((vol or 0) * DUCK_TV))
+            if not awake or vol is None or vol <= low:
+                continue                 # off, or quiet enough already
+            _tv_set(host, low)
+            _STATE["tvs"][host] = [vol, low]
+            done.append(f"TV {host.split(':')[0]}")
+        except Exception as e:  # noqa: BLE001 — TV off or not on the network
+            log.debug("tv %s: %s", host, str(e)[:120])
+    return done
+
+
+def _tvs_up():
+    back = _STATE["tvs"]
+    _STATE["tvs"] = {}
+    for host, (was, low) in back.items():
+        try:
+            _awake, vol = _tv(host)
+            if vol is not None and vol != low:
+                continue                 # turned with the remote meanwhile: his volume stays
+            _tv_set(host, was)
+        except Exception as e:  # noqa: BLE001
+            log.warning("tv %s zurück: %s", host, str(e)[:120])
+
+
 def _save():
     # 19.11.2026 09:41: Jarvis restarted while the PC was turned down, and Opera stayed at 10 %
     try:
-        if _STATE["pc"] or _STATE["bar_muted"]:
+        pc = {**_PC_LATER, **_STATE["pc"]}          # still owed to the PC counts as turned down
+        if pc or _STATE["bar_muted"] or _STATE["players"] or _STATE["tvs"]:
             STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            STATE_FILE.write_text(json.dumps({"pc": {str(k): v for k, v in _STATE["pc"].items()},
-                                              "bar_muted": _STATE["bar_muted"], "bar": SOUNDBAR}), encoding="utf-8")
+            STATE_FILE.write_text(json.dumps({"pc": {str(k): v for k, v in pc.items()},
+                                              "bar_muted": _STATE["bar_muted"], "bar": SOUNDBAR,
+                                              "players": _STATE["players"], "tvs": _STATE["tvs"]}),
+                                  encoding="utf-8")
         else:
             STATE_FILE.unlink(missing_ok=True)
     except OSError as e:
@@ -180,6 +416,8 @@ def recover():
             return False
         _STATE["pc"] = {int(k): float(v) for k, v in (left.get("pc") or {}).items()}
         _STATE["bar_muted"] = bool(left.get("bar_muted")) and left.get("bar") == SOUNDBAR
+        _STATE["players"] = {str(k): float(v) for k, v in (left.get("players") or {}).items()}
+        _STATE["tvs"] = {str(k): [int(v[0]), int(v[1])] for k, v in (left.get("tvs") or {}).items()}
         try:
             _pc_up()
         except Exception as e:  # noqa: BLE001
@@ -188,7 +426,9 @@ def recover():
             _bar_up()
         except Exception as e:  # noqa: BLE001
             log.warning("soundbar zurück: %s", str(e)[:120])
-        _STATE["pc"], _STATE["bar_muted"] = {}, False
+        _players_up()
+        _tvs_up()
+        _STATE["pc"], _STATE["bar_muted"], _STATE["players"], _STATE["tvs"] = {}, False, {}, {}
         _save()
     log.info("Lautstärke nach Neustart zurückgestellt")
     return True
@@ -216,23 +456,27 @@ def _jarvis_talking():
 
 def start(satellite):
     """The satellite began listening. Never raises."""
-    if not applies(satellite):
+    here, players, tvs = applies(satellite), players_for(satellite), tvs_for(satellite)
+    if not here and not players and not tvs:
         return []
     done = []
     with _LOCK:
         _STATE["cycle"] += 1
         _STATE["who"].add(satellite)
-        try:
-            n = _pc_down()               # sessions already turned down (still waiting for the answer) stay as they are
-            if n:
-                done.append(f"PC x{n}")
-        except Exception as e:  # noqa: BLE001 — no pycaw / not Windows: nothing to turn down
-            log.debug("pc: %s", str(e)[:120])
-        try:
-            if not _STATE["bar_muted"] and _bar_down():
-                done.append("Soundbar stumm")
-        except Exception as e:  # noqa: BLE001 — soundbar off or not on the network
-            log.debug("soundbar: %s", str(e)[:120])
+        if here:
+            try:
+                n = _pc_down()           # sessions already turned down (still waiting for the answer) stay as they are
+                if n:
+                    done.append(f"PC x{n}")
+            except Exception as e:  # noqa: BLE001 — no pycaw / not Windows: nothing to turn down
+                log.debug("pc: %s", str(e)[:120])
+            try:
+                if not _STATE["bar_muted"] and _bar_down():
+                    done.append("Soundbar stumm")
+            except Exception as e:  # noqa: BLE001 — soundbar off or not on the network
+                log.debug("soundbar: %s", str(e)[:120])
+        done += _players_down(players)
+        done += _tvs_down(tvs)
         _save()
         if _STATE["timer"]:
             _STATE["timer"].cancel()
@@ -260,7 +504,9 @@ def _restore(why=""):
             _bar_up()
         except Exception as e:  # noqa: BLE001
             log.warning("soundbar zurück: %s", str(e)[:120])
-        _STATE["pc"], _STATE["bar_muted"] = {}, False
+        _players_up()
+        _tvs_up()
+        _STATE["pc"], _STATE["bar_muted"], _STATE["players"], _STATE["tvs"] = {}, False, {}, {}
         _save()
     if why:
         log.info("Lautstärke zurück (%s)", why)
@@ -347,4 +593,4 @@ def reset():
     with _LOCK:
         if _STATE["timer"]:
             _STATE["timer"].cancel()
-        _STATE.update(who=set(), pc={}, bar_muted=False, timer=None, cycle=_STATE["cycle"] + 1)
+        _STATE.update(who=set(), pc={}, bar_muted=False, players={}, tvs={}, timer=None, cycle=_STATE["cycle"] + 1)

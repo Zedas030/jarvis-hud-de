@@ -42,6 +42,7 @@ _COND = threading.Condition()
 _LOG = []
 _SEQ = itertools.count(1)
 CLIENTS = [0]
+LOCAL = [0]                         # of those: HUD tabs on the PC itself (the only pages that read notices out)
 
 
 def quiet_now(now=None):
@@ -79,10 +80,11 @@ def _sleep_state():
             if s.get("entity_id") == SLEEP_ENTITY:
                 state = s.get("state")
                 break
-        if state is None:
+        token = os.environ.get("HA_TOKEN", "").strip()
+        if state is None and token:     # never ask without a token: HA counts that as a failed login
             import urllib.request
             url = os.environ.get("HA_URL", "").strip().rstrip("/") + "/api/states/" + SLEEP_ENTITY
-            req = urllib.request.Request(url, headers={"Authorization": "Bearer " + os.environ.get("HA_TOKEN", "").strip()})
+            req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token})
             with urllib.request.urlopen(req, timeout=4) as r:
                 state = (json.loads(r.read() or b"{}") or {}).get("state")
     except Exception:  # noqa: BLE001 — unknown: the clock decides
@@ -90,6 +92,47 @@ def _sleep_state():
     state = state if state in ("on", "off") else None
     _SLEEP.update(at=time.time(), state=state)
     return state
+
+
+# "Gute Nacht" goes off at the alarm or at 10:00 (HA). Up earlier without an alarm, he heard Jarvis at the night
+# volume (27.11.2026 08:50, "extrem leise"). His own voice at a satellite outside the bedroom in the morning
+# means he is up: SLEEP_ENTITY goes off before the answer. Bad and Schlafzimmer count as one room (bed, toilet).
+WAKE_HOURS = os.environ.get("JARVIS_WAKE_HOURS", "5-12").strip()
+SLEEP_ROOMS = {r.strip().lower() for r in os.environ.get("JARVIS_SLEEP_ROOMS", "Schlafzimmer,Bad").split(",")
+               if r.strip()}
+
+
+def _wake_hour(now):
+    try:
+        start, end = (int(x) for x in WAKE_HOURS.split("-", 1))
+    except ValueError:
+        return False
+    return start <= now.hour < end
+
+
+def woke_up(room, now=None):
+    """He spoke (his voice, checked by the caller) at a satellite in `room`. In the wake hours, outside the
+    sleep rooms, with "Gute Nacht" still on: it goes off. -> True when it was switched off."""
+    room = (room or "").strip().lower()
+    if not (SLEEP_ENTITY and room) or room in SLEEP_ROOMS or not _wake_hour(now or dt.datetime.now()):
+        return False
+    if _sleep_state() != "on":
+        return False
+    token = os.environ.get("HA_TOKEN", "").strip()
+    if not token:
+        return False
+    try:
+        import urllib.request
+        domain = SLEEP_ENTITY.split(".", 1)[0]
+        url = os.environ.get("HA_URL", "").strip().rstrip("/") + f"/api/services/{domain}/turn_off"
+        req = urllib.request.Request(url, data=json.dumps({"entity_id": SLEEP_ENTITY}).encode(), method="POST",
+                                     headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=4):
+            pass
+    except Exception:  # noqa: BLE001 — HA away: he stays at the night volume, as before
+        return False
+    _SLEEP.update(at=time.time(), state="off")
+    return True
 
 
 def sleeping(now=None):
@@ -168,6 +211,39 @@ def notices_since(ts):
     except (OSError, ValueError):
         return []
     return [r for r in rows if r.get("at", 0) >= ts]
+
+
+# ── who read a notice out ─────────────────────────────────────
+# A notice is read out by the HUD tab on the PC. With Jarvis on the server that tab is not always there
+# (PC off, tab closed or put to sleep by the browser): notice_voice.py then says it in the user's room.
+# Whoever speaks claims the notice first, so it is never said twice.
+def spoken(text, by="hud"):
+    """Someone is about to read `text` out. False when it is a notice another speaker already said
+    (the caller stays quiet); True otherwise — also for text that is no notice at all (an answer)."""
+    text = " ".join((text or "").split())
+    with _COND:
+        for ev in reversed(_LOG):
+            if ev["t"] in ("say", "alarm") and " ".join((ev.get("text") or "").split()) == text:
+                if ev.get("spoken") and ev["spoken"] != by:
+                    return False
+                ev["spoken"] = by
+                return True
+    return True
+
+
+def unspoken(now=None, grace=8.0, alarm_grace=60.0, max_age=180.0):
+    """Notices meant to be heard that nobody claimed in time, oldest first. An alarm rings in the HUD
+    before it is read out, so with a HUD tab on the PC it gets `alarm_grace` instead of `grace`."""
+    now = time.time() if now is None else now
+    out = []
+    with _COND:
+        for ev in _LOG:
+            if ev["t"] not in ("say", "alarm") or not ev.get("text") or ev.get("silent") or ev.get("spoken"):
+                continue
+            wait = alarm_grace if ev["t"] == "alarm" and LOCAL[0] > 0 else grace
+            if wait <= now - ev["at"] <= max_age:
+                out.append(dict(ev))
+    return out
 
 
 def _norm(text):

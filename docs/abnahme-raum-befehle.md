@@ -32,11 +32,31 @@ Aufgefallen: Jarvis lief vor dem Test seit etwa 12:09 nicht (kein Absturz im Log
 
 Dabei gefunden und behoben: Ein gelernter Wortlaut („Licht an“ → `light.licht`) übersprang die Rückfrage im Schlafzimmer, und der Sonos-Schalter „Schlafzimmer TV-Autoplay“ galt als Gerät. Für beides gibt es jetzt einen Test.
 
+## Trockenlauf 27.11.2026, 07:50–07:58 Uhr (Server, echtes HA, Schalten abgefangen)
+
+Jarvis läuft seit 25.11. auf dem Ubuntu-Server, das Raum-Bewusstsein ist dort an (`JARVIS_ROOM_SCOPE` Standard 1).
+Probe: Raum und Melder fest vorgegeben, Geräte, Bereiche und gelernte Wortlaute echt, `jarvis_mcp._home` aufgezeichnet.
+
+| Lage | Befehl | Ergebnis |
+|---|---|---|
+| Wohnzimmer sicher | „Licht an/aus“, „TV an“, „Heizung an“, „Mach es wärmer“ | LED, `switch.tv`, beide Wohnzimmer-Thermostate, 21 °C · Ausgabe Soundbar Wohnzimmer |
+| Schlafzimmer sicher | „Licht an/aus“, „TV an“, „wärmer“, „TV im Wohnzimmer an“ | Hue Schlafzimmer, `switch.tv_schlafzimmer`, Schlafzimmer-Thermostate, genannter Raum gewinnt · Ausgabe Sonos Schlafzimmer |
+| unsicher (Helfer Wohnzimmer, Schlafzimmer-Melder belegt) | „TV an“ → „Wohnzimmer“, „Heizung an“ → „Vergiss es“ | Rückfrage, dann `switch.tv`; Abbruch schaltet nichts |
+| HA nicht erreichbar | – | Status `offline`, Kontext „Aufenthaltsort unbekannt … kurz nachfragen“ |
+
+Gefunden und behoben (07:55): Unsicher schaltete „Licht an“ ohne Rückfrage die LED. Der gelernte Wortlaut „licht“ →
+`light.licht` stammt vom 15.10., als die LED das einzige Licht war, und übersprang die Rückfrage. Jetzt fragt ein
+bloßes „Licht an“ nach, wenn beide Räume eine Lampe haben; „Schlafzimmer“ schaltet die Hue. Test
+`Unsure.test_bare_light_on_asks_when_both_rooms_have_a_lamp`, Server 1339 Tests OK.
+
+Der Punkt „Im Schlafzimmer kommt bei ‚Licht an‘ die Rückfrage“ ist überholt: Seit 06.11. gibt es die Hue im Schlafzimmer,
+„Licht an“ schaltet dort sie.
+
 ## Offen (braucht Nutzer zu Hause und den Branch live)
 
 - [ ] Echter Raumwechsel: `scripts\room_probe.py --watch` laufen lassen, Wohnzimmer → Schlafzimmer → Bad → Wohnzimmer gehen
 - [x] „Licht an“ im Wohnzimmer schaltet die LED (live 05.11., 16:41)
-- [ ] Im Schlafzimmer kommt bei „Licht an“ die Rückfrage. Ein zweites schaltbares Licht gibt es im Haus nicht
+- [ ] Im Schlafzimmer schaltet „Licht an“ die Hue (trocken geprüft 27.11., live noch nicht)
 - [ ] Antwort über den Sonos im Schlafzimmer, während dort Musik läuft: Musik wird leiser und spielt danach weiter (Lautstärke, Titel, Gruppierung)
 - [ ] Nachfrage beim Durchlaufen (Helfer noch alter Raum, neuer Melder belegt)
 - [ ] Fallback: Sonos stromlos → „Der Lautsprecher … ist gerade nicht erreichbar“ am Gerät; HA gestoppt → „Ich sehe gerade nicht, in welchem Raum Sie sind“

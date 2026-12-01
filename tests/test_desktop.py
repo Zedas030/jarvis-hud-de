@@ -26,6 +26,7 @@ WINS = [(101, "Spotify Premium", "spotify.exe"), (102, "Jarvis – Opera", "oper
 class Windows(unittest.TestCase):
     def setUp(self):
         self._w, self._p, self._mon = desktop.windows, desktop.place, desktop.monitors
+        self._win, desktop.IS_WIN = desktop.IS_WIN, True     # the windows are faked below: runs on Linux too
         self.placed = []
         desktop.windows = lambda: WINS
         desktop.place = lambda hwnd, pos, mon=1: self.placed.append((hwnd, pos, mon)) or True
@@ -33,6 +34,7 @@ class Windows(unittest.TestCase):
 
     def tearDown(self):
         desktop.windows, desktop.place, desktop.monitors = self._w, self._p, self._mon
+        desktop.IS_WIN = self._win
 
     def test_find(self):
         self.assertEqual(desktop.find_window("spotify"), 101)

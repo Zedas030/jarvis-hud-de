@@ -46,6 +46,12 @@
       "name": "Trockner",
       "article": "der ",
       "power": "sensor.trockner_power"
+    },
+    {
+      "name": "Spülmaschine",
+      "article": "die ",
+      "power": "sensor.dishwasher_power",
+      "in_ha": true
     }
   ],
   "device_aliases": {
@@ -92,5 +98,9 @@
         "binary_sensor.bathroom_presence"
       ]
     }
+  },
+  "metering_only": {
+    "_comment": "Steckdosen, die nur den Verbrauch messen: Jarvis schaltet sie nie. Wert = das Gerät, das stattdessen gesteuert wird",
+    "switch.air_purifier_plug": "fan.air_purifier"
   }
 }

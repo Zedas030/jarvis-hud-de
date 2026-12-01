@@ -134,10 +134,18 @@ def _session():
         # subscribe first, then read the full list: nothing that changes in between is lost
         ws.send(json.dumps({"id": 1, "type": "subscribe_events", "event_type": "state_changed"}))
         ws.send(json.dumps({"id": 2, "type": "get_states"}))
-        # alarms HA forwards for Jarvis (Uptime Kuma's webhook, kuma_alerts.py)
-        ws.send(json.dumps({"id": 3, "type": "subscribe_events", "event_type": "jarvis_alert"}))
-        # "Musik wandert mit" moved a song onto the bedroom Sonos: Jarvis adds the rest of the queue (sonos_queue.py)
-        ws.send(json.dumps({"id": 4, "type": "subscribe_events", "event_type": "jarvis_musik_sonos"}))
+        # HA rejects an id that is not higher than the last one ("id_reuse"): a subscription sent out of order
+        # never arrives (until 27.11.2026 that silently swallowed "Waschmaschine fertig"). So the ids are counted here.
+        subs = [
+            "jarvis_alert",             # alarms HA forwards for Jarvis (Uptime Kuma's webhook, kuma_alerts.py)
+            "jarvis_musik_sonos",       # "Musik wandert mit" moved a song onto the bedroom Sonos: add the rest of the queue
+            "jarvis_musik_wohnzimmer",  # ... and brought it back onto the living-room soundbar: put the playlist back on
+            "jarvis_geraet_fertig",     # a washing machine or dishwasher finished (HA automation "Jarvis: Gerät fertig melden")
+        ]
+        sub_ids = {}
+        for n, etype in enumerate(subs, start=3):
+            sub_ids[n] = etype
+            ws.send(json.dumps({"id": n, "type": "subscribe_events", "event_type": etype}))
         while True:
             try:
                 msg = json.loads(ws.recv(timeout=STALE_S))
@@ -146,7 +154,10 @@ def _session():
             now = time.time()
             with _LOCK:
                 _ST["last_msg"] = now
-            if msg.get("type") == "result" and msg.get("id") == 2:
+            if msg.get("type") == "result" and msg.get("id") in sub_ids and not msg.get("success"):
+                log.warning("Home Assistant lehnt das Abo %s ab: %s", sub_ids[msg["id"]],
+                            str((msg.get("error") or {}).get("message") or msg.get("error"))[:120])
+            elif msg.get("type") == "result" and msg.get("id") == 2:
                 if not msg.get("success"):
                     raise ConnectionError("get_states abgelehnt")
                 with _LOCK:
@@ -161,6 +172,8 @@ def _session():
                         threading.Thread(target=listen_duck.recover, daemon=True, name="listen-duck-recover").start()
                         import alexa_voice
                         threading.Thread(target=alexa_voice.recover, daemon=True, name="echo-volume-recover").start()
+                        import soundbar      # left on Wi-Fi at voice volume by a Jarvis that restarted mid-answer
+                        threading.Thread(target=soundbar.recover, daemon=True, name="soundbar-recover").start()
                     except Exception as e:  # noqa: BLE001
                         log.warning("listen_duck: %s", str(e)[:120])
                 WAKE.set()
@@ -173,6 +186,18 @@ def _session():
                     sonos_queue.on_event((msg.get("event") or {}).get("data") or {})
                 except Exception as e:  # noqa: BLE001 — never let it break the live view
                     log.warning("sonos_queue: %s", str(e)[:120])
+            elif msg.get("type") == "event" and (msg.get("event") or {}).get("event_type") == "jarvis_musik_wohnzimmer":
+                try:
+                    import sonos_queue
+                    sonos_queue.on_back((msg.get("event") or {}).get("data") or {})
+                except Exception as e:  # noqa: BLE001 — never let it break the live view
+                    log.warning("sonos_queue: %s", str(e)[:120])
+            elif msg.get("type") == "event" and (msg.get("event") or {}).get("event_type") == "jarvis_geraet_fertig":
+                try:
+                    import watchers
+                    watchers.appliance_done((msg.get("event") or {}).get("data") or {})
+                except Exception as e:  # noqa: BLE001 — never let it break the live view
+                    log.warning("appliance_done: %s", str(e)[:120])
             elif msg.get("type") == "event":
                 data = (msg.get("event") or {}).get("data") or {}
                 _satellite(data)

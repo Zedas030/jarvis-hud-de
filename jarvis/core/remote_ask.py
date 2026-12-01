@@ -62,8 +62,25 @@ def speakable(text):
     return re.sub(r"\s+([.,!?;:])", r"\1", " ".join(" ".join(out).split()))
 
 
-def hint_for(room=""):
-    return HINT.format(room=f" im Raum {room}" if room else "")[:1000]
+DOUBT = (" Die Stimme klang nicht eindeutig nach Nutzer, eher nach Fernseher oder Hintergrund: Ist der Text nicht "
+         "klar eine Bitte oder Frage an dich, antworte nur mit IGNORIEREN.")
+DOUBT_S = 30.0           # the doubt belongs to the clip just heard, not to a later request
+
+
+def hint_for(room="", doubt=False):
+    return (HINT.format(room=f" im Raum {room}" if room else "") + (DOUBT if doubt else ""))[:1000]
+
+
+_VOICE = {"at": 0.0, "verdict": ""}       # the speaker check of the last clip heard (voice_match)
+
+
+def _doubt(now=None):
+    """The clip this request came from sounded only half like him: the model gets told (once)."""
+    now = time.time() if now is None else now
+    with _ACTIVE_LOCK:
+        doubt = _VOICE["verdict"] == "unsure" and now - _VOICE["at"] <= DOUBT_S
+        _VOICE.update(verdict="")
+    return doubt
 
 
 def ignored(text, partial=False):
@@ -105,16 +122,21 @@ class RoomVoice:
     """Says an answer on the room's speaker while it is still being written, as the voice engine does at the
     PC: the first sentence (or clause) goes out as soon as it is complete. On a Sonos every further sentence
     joins the same live announcement (sonos.say), an Echo queues them (alexa_voice.say). The first sentence
-    that fails stops it — that one and all after it are left for the satellite to read."""
+    that fails stops it — that one and all after it are left for the satellite to read. The soundbar is the one
+    exception: when it does not start, the room's Echo says the sentence instead (a Voice PE has no voice of its
+    own, so "left for the satellite" meant silence — 27.11.2026 08:52)."""
 
-    def __init__(self, target):
+    def __init__(self, target, room=""):
         import voice_tts
         self.target = target
+        self.room = room
+        self.stood_in = False
         self.splitter = voice_tts.Splitter(_tts_cfg())
         self.q = queue.Queue()
         self.lock = threading.Lock()
         self.spoken, self.left = [], []
         self.failed = False
+        self.first_text_at = self.first_said_at = None    # when the first sentence was ready / handed to the speaker
         self.thread = threading.Thread(target=self._run, daemon=True, name="room-voice")
         self.thread.start()
 
@@ -126,6 +148,8 @@ class RoomVoice:
     def add(self, text):
         text = speakable(text)
         if text:
+            if self.first_text_at is None:
+                self.first_text_at = time.time()
             self.q.put(text)
 
     def cancel(self):
@@ -168,6 +192,30 @@ class RoomVoice:
             chunks, mime, _ = voice.speak_stream(text)
             sonos.say(self.target, chunks, mime, text, quiet=events.sleeping())
 
+    def _stand_in(self, text):
+        """The soundbar did not start: once, the room's Echo takes over and says `text`. -> True when it did."""
+        import soundbar
+        import whereabouts
+        with self.lock:
+            if self.stood_in or self.failed or not soundbar.is_bar(self.target):
+                return False
+            self.stood_in = True
+        other = whereabouts.speaker(self.room)       # the bar counts as away now: the Echo (or nothing)
+        if not other or soundbar.is_bar(other):
+            return False
+        log.info("room speaker %s fiel aus, %s springt ein", self.target, other)
+        self.target = other
+        try:
+            self._say(text)
+        except Exception as e:  # noqa: BLE001
+            log.warning("room speaker %s: %s", other, str(e)[:160])
+            return False
+        with self.lock:
+            self.spoken.append(text)
+            if self.first_said_at is None:
+                self.first_said_at = time.time()
+        return True
+
     def _run(self):
         while True:
             text = self.q.get()
@@ -180,9 +228,13 @@ class RoomVoice:
                     self._say(text)
                     with self.lock:
                         self.spoken.append(text)
+                        if self.first_said_at is None:
+                            self.first_said_at = time.time()
                     continue
                 except Exception as e:  # noqa: BLE001 — sonos.Fallback, HA down, no voice credits
                     log.warning("room speaker %s: %s", self.target, str(e)[:160])
+                    if self._stand_in(text):
+                        continue
             with self.lock:
                 self.failed = True
                 self.left.append(text)
@@ -204,7 +256,7 @@ def _run(text, port, token, room, deadline, timeout, on_text, flags=None):
     reply, status, denied = [], "ok", 0
     try:
         conn, resp = _post(port, token, "/api/run",
-                           {"message": text, "typed": False, "hint": hint_for(room)}, timeout)
+                           {"message": text, "typed": False, "hint": hint_for(room, _doubt())}, timeout)
     except OSError as e:
         log.warning("loopback /api/run: %s", str(e)[:120])
         return "Ich komme gerade nicht an mich selbst heran. Versuch es gleich noch einmal.", "error", 0
@@ -252,6 +304,13 @@ def _run(text, port, token, room, deadline, timeout, on_text, flags=None):
     return "".join(reply), status, denied
 
 
+_TIMING = threading.local()               # the stage times of this thread's last ask, for the audit line
+
+
+def last_timing():
+    return {k: v for k, v in (getattr(_TIMING, "last", None) or {}).items() if v is not None}
+
+
 _ACTIVE = {"asks": 0, "voices": []}       # running asks and their room voices, for hush()
 _ACTIVE_LOCK = threading.Lock()
 
@@ -275,7 +334,7 @@ def ask(text, port, token, room="", speak=False, timeout=None):
     try:
         out = _ask(text, port, token, room, speak, timeout)
         try:
-            import wake_learn             # "Stopp" with nothing to stop = the satellite woke up by mistake
+            import wake_learn             # "Jarvis" again with nothing to stop = the satellite woke up by mistake
             wake_learn.asked(text, out.get("status"))
         except Exception as e:  # noqa: BLE001
             log.warning("wake_learn: %s", str(e)[:120])
@@ -283,6 +342,25 @@ def ask(text, port, token, room="", speak=False, timeout=None):
     finally:
         with _ACTIVE_LOCK:
             _ACTIVE["asks"] -= 1
+
+
+def _own_voice(now=None):
+    """The clip this request came from was his voice (voice_match "match"), not the TV or a guest."""
+    now = time.time() if now is None else now
+    with _ACTIVE_LOCK:
+        return _VOICE["verdict"] == "match" and now - _VOICE["at"] <= DOUBT_S
+
+
+def _morning(room):
+    """His voice outside the bedroom in the morning: "Gute Nacht" goes off, the answer comes at the day volume."""
+    if not _own_voice():
+        return
+    try:
+        import events
+        if events.woke_up(room):
+            log.info("Gute Nacht aus: seine Stimme morgens im %s", room)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Gute Nacht aus: %s", str(e)[:120])
 
 
 def _ask(text, port, token, room="", speak=False, timeout=None):
@@ -298,13 +376,24 @@ def _ask(text, port, token, room="", speak=False, timeout=None):
         heard_in, room = room, room_scope.answer_room(room)
         if room != heard_in:
             log.info("Satellit im Raum %s, Antwort im %s (Präsenz)", heard_in or "ohne Bereich", room or "-")
+        _morning(heard_in)
     target = room_speaker(room) if speak else ""
-    voice_out = RoomVoice(target) if target else None
+    voice_out = RoomVoice(target, room) if target else None
     if voice_out:
         with _ACTIVE_LOCK:
             _ACTIVE["voices"].append(voice_out)
+    t0 = time.time()
     try:
-        return _answer(text, port, token, room, deadline, timeout, voice_out, target)
+        out = _answer(text, port, token, room, deadline, timeout, voice_out, target)
+        # where the wait goes ("es dauert zu lange, bis die Antwort kommt", 22.11.2026): milliseconds from the
+        # text arriving here to the first sentence being ready, to the speaker taking it, and to the end
+        ms = lambda at: None if at is None else int((at - t0) * 1000)  # noqa: E731
+        _TIMING.last = {"first_sentence_ms": ms(voice_out.first_text_at) if voice_out else None,
+                        "speaker_ms": ms(voice_out.first_said_at) if voice_out else None,
+                        "total_ms": ms(time.time())}
+        log.info("Satellit: erster Satz nach %s ms, am Lautsprecher %s ms, fertig nach %s ms (%s)",
+                 _TIMING.last["first_sentence_ms"], _TIMING.last["speaker_ms"], _TIMING.last["total_ms"], out["status"])
+        return out
     finally:
         if voice_out:
             with _ACTIVE_LOCK:
@@ -346,9 +435,9 @@ def _answer(text, port, token, room, deadline, timeout, voice_out, target):
     if voice_out.spoken and not left:
         import satellite_followup
         import sonos
-        out["spoken_on"] = sonos.label(target)    # the satellite stays silent, the room's speaker said it
+        out["spoken_on"] = sonos.label(voice_out.target)   # the satellite stays silent, the room's speaker said it
         try:
-            satellite_followup.after_answer(raw, target)   # a question back: the satellite listens again
+            satellite_followup.after_answer(raw, voice_out.target)   # a question back: the satellite listens again
         except Exception as e:  # noqa: BLE001
             log.warning("follow-up: %s", str(e)[:120])
     elif voice_out.spoken:
@@ -374,18 +463,28 @@ def _recognizer():
     return _HEAR["rec"]
 
 
+ON_LISTEN = []            # the server hangs its Claude prewarm in here
+
+
 def warm():
     """Home Assistant calls this when the satellite starts listening: Whisper may have been freed while idle
-    (voice.unload_stt), and loading it takes ~3 s — better while the user is still speaking."""
+    (voice.unload_stt), and loading it takes ~3 s — better while the user is still speaking. The same goes for
+    the Claude processes kept waiting: one that died is replaced while he talks."""
+    for fn in ON_LISTEN:
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001
+            log.warning("prewarm: %s", str(e)[:120])
     import voice
-    if voice._WHISPER.get("model") is None and voice.local_stt_available():
-        threading.Thread(target=voice._fw_model, daemon=True, name="hear-warm").start()
+    voice.warm_stt()
 
 
-def hear(pcm):
+def hear(pcm, cut=False):
     """16 kHz 16-bit mono PCM -> {"text", "status": ok|empty|error, "ms"}. Same beam, vocabulary and ghost
-    filter as the voice engine (voice_stt.Recognizer.final)."""
+    filter as the voice engine (voice_stt.Recognizer.final). `cut`: Home Assistant stopped listening because
+    two windows in a row were not his voice (probe) — then only a clear match goes on."""
     t = time.time()
+    voice_check = _VoiceCheck(pcm)        # whose voice it is, while Whisper writes it down
     try:
         rec = _recognizer()
         if not rec.available:
@@ -394,9 +493,84 @@ def hear(pcm):
     except Exception as e:  # noqa: BLE001 — CUDA trouble, model download: HA falls back to the Pi
         log.warning("hear: %s", str(e)[:160])
         return {"text": "", "status": "error", "ms": int((time.time() - t) * 1000)}
+    vm = voice_check.result() if text else {"verdict": "off", "score": None}
+    # A cut clip is the TV's first seconds; the whole of it can land just above the line (0.26 at 22:09 that day).
+    foreign = vm["verdict"] == "other" or (cut and vm["verdict"] in ("unsure", "short"))
     try:
         import wake_learn                 # keeps the audio of a wake-up nobody wanted
-        wake_learn.heard(pcm, text)
+        wake_learn.heard(pcm, "" if foreign else text, foreign=foreign)
     except Exception as e:  # noqa: BLE001
         log.warning("wake_learn: %s", str(e)[:120])
-    return {"text": text, "status": "ok" if text else "empty", "ms": int((time.time() - t) * 1000)}
+    ms = int((time.time() - t) * 1000)
+    try:                                  # which ear heard it (pc / groq / local) — after 25.11.2026 nobody could tell
+        import hear_clips
+        import voice
+        ear = voice._CLOUD_STT.get("last") or "?"
+        lv = (hear_clips.save(pcm, text, ear, ms, voice=vm["score"]) or hear_clips.levels(pcm))   # scripts/hear_replay.py
+        log.info("hear: %s, %.1f s Audio, %d ms, %d Zeichen, Pegel %s dB (Spitze %s dB), Stimme %s%s", ear,
+                 lv["seconds"], ms, len(text), lv["rms_db"], lv["peak_db"], vm["verdict"],
+                 "" if vm["score"] is None else f" {vm['score']:.2f}")
+    except Exception:  # noqa: BLE001
+        pass
+    with _ACTIVE_LOCK:
+        _VOICE.update(at=time.time(), verdict=vm["verdict"])
+    if foreign:
+        # The TV or a video, not him (26.11.2026): nothing goes on to the model, so nothing is answered.
+        log.info("Satellit: fremde Stimme (%s%s), verworfen: %s", "-" if vm["score"] is None else f"{vm['score']:.2f}",
+                 ", abgebrochen" if cut else "", text[:80])
+        return {"text": "", "status": "empty", "ms": ms, "voice": "other"}
+    _voice_learn(vm)
+    return {"text": text, "status": "ok" if text else "empty", "ms": ms}
+
+
+def probe(pcm):
+    """A piece of what the satellite hears while it still listens (Home Assistant's stt.jarvis sends 3-s windows):
+    whose voice is it? No Whisper, nothing kept. -> {"text": "", "status": "probe", "voice", "score"}.
+    Two foreign windows in a row and the integration stops listening (26.11.2026: a TV that woke the satellite
+    kept the room muted for up to 15 s, though nothing it said would be answered)."""
+    try:
+        import voice_match
+        vm = voice_match.check(pcm)
+    except Exception as e:  # noqa: BLE001
+        log.warning("probe: %s", str(e)[:120])
+        vm = {"verdict": "off", "score": None}
+    if vm["verdict"] == "other":
+        log.info("Satellit hört noch zu: fremde Stimme (%.2f)", vm["score"])
+    return {"text": "", "status": "probe", "voice": vm["verdict"], "score": vm["score"]}
+
+
+class _VoiceCheck:
+    """voice_match.check in its own thread: ~0.1 s on the server's CPU, hidden behind Groq's ~0.3 s."""
+
+    def __init__(self, pcm):
+        self._out = {"verdict": "off", "score": None}
+        self._thread = None
+        if not pcm:
+            return
+        try:
+            import voice_match
+        except Exception:  # noqa: BLE001 — numpy/onnxruntime missing: no check
+            return
+        if not voice_match.ENABLED:
+            return
+        self._thread = threading.Thread(target=self._run, args=(voice_match, bytes(pcm)), daemon=True,
+                                        name="voice-match")
+        self._thread.start()
+
+    def _run(self, voice_match, pcm):
+        self._out = voice_match.check(pcm)
+
+    def result(self, timeout=3.0):
+        if self._thread is not None:
+            self._thread.join(timeout)
+        return self._out if self._thread is None or not self._thread.is_alive() else {"verdict": "off", "score": None}
+
+
+def _voice_learn(vm):
+    if vm.get("verdict") != "match":
+        return
+    try:
+        import voice_match
+        voice_match.learn(vm)
+    except Exception as e:  # noqa: BLE001
+        log.warning("voice_match: %s", str(e)[:120])

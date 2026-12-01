@@ -196,6 +196,34 @@ def period(text, today=None):
     return None
 
 
+def _digested(days, per_day=3, max_days=3):
+    """The nightly day digests (day_digest.py) of the period, spoken: the topics, not the first words of
+    every exchange. Days not digested yet (today) count as one line with their number of exchanges."""
+    try:
+        import day_digest
+    except ImportError:
+        return None
+    parts, missing = [], []
+    for day in days[-max_days:]:
+        d = day_digest.read(day)
+        if not d:
+            missing.append(day)
+            continue
+        points = [(p.split(": ", 1)[0] if len(days) > 1 else p).rstrip(" .;") for p in d["themen"][:per_day]]
+        parts.append((day, points))
+    if not parts:
+        return None
+    if len(parts) == 1 and len(days) == 1:
+        text = "Da ging es um Folgendes. " + ". ".join(parts[0][1]) + "."
+    else:
+        text = " ".join(f"{_label(day)}: " + ", ".join(points) + "." for day, points in parts)
+    if dt.date.today() in missing:
+        text += " Heute fasse ich erst in der Nacht zusammen."
+    if len(days) > max_days:
+        text = f"Die letzten {max_days} von {len(days)} Tagen. " + text
+    return text
+
+
 def handle(n):
     m = _ASKED.search(n)
     if m:
@@ -216,6 +244,9 @@ def handle(n):
             return None
         rows = timeline(when[0], when[1])
         talk = [(e["day"], u) for e in rows for _, u, _ in e["talk"]]
+        digested = _digested(sorted({d for d, _ in talk}))
+        if digested:
+            return digested
         if not talk:
             return "In dem Zeitraum steht nichts im Gesprächsprotokoll, Sir."
         topics = []

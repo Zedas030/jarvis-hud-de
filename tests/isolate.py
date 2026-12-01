@@ -16,7 +16,7 @@ _GUARDED = ("commands", "memory", "lists", "routines", "learning", "pronounce", 
             "emergency", "personality", "desktop", "infra", "assistant", "mail_events", "shipments", "spotify",
             "sonos", "energy_coach", "away_check", "homelab_review", "events", "house_habits", "weather_alerts",
             "alexa_voice", "morning_echo", "user_habits", "wellbeing", "maintenance", "focus", "selfcheck", "daytime",
-            "episodes", "departure", "phone_actions", "proactive", "proactive_config", "proactive_sources")
+            "episodes", "departure", "phone_actions", "proactive", "proactive_config", "proactive_sources", "hear_clips", "memory_vec", "soundbar", "heard_learn", "voice_match", "day_digest", "golf_training")
 _early = [m for m in _GUARDED if m in sys.modules and "isolate" not in sys.modules]
 if _early:
     raise RuntimeError(f"tests/isolate.py must be imported before {', '.join(_early)} — real data at risk")
@@ -24,11 +24,15 @@ if _early:
 TMP = pathlib.Path(tempfile.mkdtemp(prefix="jarvis-test-"))
 os.environ.update(JARVIS_STATE=str(TMP / "state.json"), JARVIS_VAULT=str(TMP / "vault"),
                   JARVIS_ROUTINES=str(TMP / "routines.json"), HA_TOKEN="", JARVIS_SHOPPING_LIST="",
+                  # no test reaches the real Home Assistant: every request without the token was a
+                  # "failed login" notification there (22.11.2026). Port 9 answers nothing.
+                  HA_URL="http://127.0.0.1:9",
                   JARVIS_TODO_LIST="", JARVIS_LOCAL_ROUTER="1", JARVIS_QUIET_HOURS="22-7",
-                  JARVIS_PC_AUDIO="0",   # the PC's own sound (pc_audio.py) never makes a test strict
+                  JARVIS_PC_AUDIO="0", WHISPER_CLOUD_FALLBACK="", JARVIS_PC="local", JARVIS_PC_TOKEN="",   # the PC's own sound (pc_audio.py) never makes a test strict
                   # no sign of life, no live HA, no NAS upload from a test; the index lives in the temp folder
-                  JARVIS_HEARTBEAT="0", JARVIS_HA_WS="0", JARVIS_MEMORY_NAS="0",
-                  JARVIS_MEMORY_INDEX=str(TMP / "memory_index.sqlite"),
+                  JARVIS_SONOS_MUSIC_GUARD="0",   # no snapshot/restore thread from a test (test_sonos turns it on)
+                  JARVIS_HEARTBEAT="0", JARVIS_HA_WS="0", JARVIS_MEMORY_NAS="0", JARVIS_HEAR_CLIPS_DIR=str(TMP / "hear_clips"), JARVIS_VOICE_PROFILE=str(TMP / "voice_profile.json"),
+                  JARVIS_MEMORY_INDEX=str(TMP / "memory_index.sqlite"), JARVIS_MEMORY_VEC="0", JARVIS_MEMORY_VEC_DB=str(TMP / "memory_vec.sqlite"),
                   JARVIS_LEARNED=str(TMP / "learned.json"), JARVIS_PRONOUNCE=str(TMP / "aussprache.json"),
                   JARVIS_APPS=str(TMP / "apps.json"), JARVIS_PROPOSALS=str(TMP / "proposals.json"),
                   JARVIS_HEALTH_DATA=str(TMP / "health.json"), JARVIS_HOMELAB_CONFIG=str(TMP / "homelab.json"),
@@ -39,7 +43,7 @@ os.environ.update(JARVIS_STATE=str(TMP / "state.json"), JARVIS_VAULT=str(TMP / "
                   JARVIS_PERM_URL="http://127.0.0.1:9/api/permission/request",
                   JARVIS_HOMELAB_HISTORY=str(TMP / "homelab_events.jsonl"), JARVIS_PHONE_NOTIFY="", JARVIS_TASKS=str(TMP / "tasks.json"), JARVIS_METRICS_DAILY=str(TMP / "metrics_daily.json"),
                   JARVIS_DOC_INDEX=str(TMP / "docindex.sqlite"), JARVIS_DOC_ROOTS="",
-                  JARVIS_MAIL_EVENTS=str(TMP / "mail_events.json"), JARVIS_MAIL_EVENTS_DAILY="0", JARVIS_MAIL_MARKED=str(TMP / "mail_marked.json"), JARVIS_LISTEN_DUCK="0", JARVIS_SOUNDBAR_HOST="", JARVIS_LISTEN_DUCK_STATE=str(TMP / "listen_duck.json"), JARVIS_ALEXA_VOLUME_STATE=str(TMP / "alexa_volume.json"), JARVIS_SAT_FOLLOWUP="0", JARVIS_HEARD_FIX=str(TMP / "heard.json"), JARVIS_ALEXA_NIGHT_VOLUME="0.2", JARVIS_ALEXA_LATE_VOLUME="0",
+                  JARVIS_MAIL_EVENTS=str(TMP / "mail_events.json"), JARVIS_MAIL_EVENTS_DAILY="0", JARVIS_MAIL_MARKED=str(TMP / "mail_marked.json"), JARVIS_LISTEN_DUCK="0", JARVIS_LISTEN_DUCK_PLAYERS="", JARVIS_LISTEN_DUCK_TVS="",JARVIS_SOUNDBAR_HOST="", JARVIS_SOUNDBAR_STATE=str(TMP / "soundbar.json"), JARVIS_LISTEN_DUCK_STATE=str(TMP / "listen_duck.json"), JARVIS_ALEXA_VOLUME_STATE=str(TMP / "alexa_volume.json"), JARVIS_SAT_FOLLOWUP="0", JARVIS_HEARD_FIX=str(TMP / "heard.json"), JARVIS_ALEXA_NIGHT_VOLUME="0.2", JARVIS_ALEXA_LATE_VOLUME="0",
                   JARVIS_SHIPMENTS_FILE=str(TMP / "shipments.json"), JARVIS_SHIPMENTS="0", DHL_API_KEY="", TRACK17_API_KEY="",
                   JARVIS_WAKE_LOG=str(TMP / "wake_device.log"), JARVIS_WAKE_LEARN_LOG=str(TMP / "wake_false.jsonl"), JARVIS_WAKE_LEARN_DIR=str(TMP / "wake_false"), JARVIS_ENERGY_COACH="0", JARVIS_HOMELAB_REVIEW="0", JARVIS_HABITS="0", JARVIS_WEATHER_ALERTS="0",
                   JARVIS_NOTICES=str(TMP / "notices.jsonl"), JARVIS_POWER_PRICE="0.30",
@@ -49,7 +53,7 @@ os.environ.update(JARVIS_STATE=str(TMP / "state.json"), JARVIS_VAULT=str(TMP / "
                   JARVIS_ENERGY_COACH_CONFIG=str(TMP / "energy_coach_config.json"),
                   JARVIS_SPOTIFY_CLIENT_ID="", JARVIS_SPOTIFY_TOKEN=str(TMP / "spotify_token.json"),
                   JARVIS_SPOTIFY_HELD=str(TMP / "spotify_held.json"), JARVIS_SPOTIFY_LOG=str(TMP / "spotify.log"),
-                  JARVIS_SELFCHECK=str(TMP / "selfcheck.jsonl"), JARVIS_USER_HABITS="0", JARVIS_WELLBEING="0",
+                  JARVIS_SELFCHECK=str(TMP / "selfcheck.jsonl"), JARVIS_HEARD_LEARN="0", JARVIS_DAY_DIGEST="0", JARVIS_TRACKMAN=str(TMP / "trackman.json"), JARVIS_DIGEST_LOCAL="0", JARVIS_HEARD_LEARN_STATE=str(TMP / "heard_learn.json"), JARVIS_HEARD_LEARN_USAGE=str(TMP / "usage.jsonl"), JARVIS_USER_HABITS="0", JARVIS_WELLBEING="0",
                   JARVIS_MAINTENANCE="0", JARVIS_POWER_BUDGET_EUR="0", JARVIS_WHISPER_HOURS="22-7",
                   PAPERLESS_URL="", PAPERLESS_TOKEN="", UNIFI_URL="", UNIFI_API_KEY="", UNIFI_USER="", UNIFI_PASSWORD="",
                   JELLYFIN_URL="", JELLYFIN_API_KEY="", JELLYFIN_USER="")

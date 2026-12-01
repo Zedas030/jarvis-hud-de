@@ -45,14 +45,16 @@ CLASSES = {
     "pi_status": READ, "pi_run": CONFIRM,   # pi_run = ssh: every command a card
     "nas_status": READ, "network_devices": READ, "net_diagnose": READ,
     "pc_status": READ, "backup_status": READ, "resource_status": READ, "forecast_status": READ,
-    "weather": READ, "music": LIMITED_WRITE, "garmin_health": READ, "health_log": LIMITED_WRITE,
+    "weather": READ, "music": LIMITED_WRITE, "garmin_health": READ, "health_history": READ, "health_log": LIMITED_WRITE,
     # timers, lists, routines
     "reminder_add": LIMITED_WRITE, "reminder_list": READ, "reminder_cancel": LIMITED_WRITE,
     "list_read": READ, "list_add": LIMITED_WRITE, "list_remove": LIMITED_WRITE,
     "routine_list": READ, "routine_save": LIMITED_WRITE, "routine_delete": LIMITED_WRITE,
+    "routine_run": LIMITED_WRITE,    # only what the user saved himself: the same steps as his trigger phrase
     # learning modules
     "proposal_list": READ, "proposal_decline": LIMITED_WRITE, "proposal_accept": CONFIRM, "rule_remove": CONFIRM,
     "skill_list": READ, "skill_undo": CONFIRM, "context_snapshot": READ,
+    "learn_word": LIMITED_WRITE,     # only config/learned.json → words; short words, never "nicht"/"an"; undo via skill_undo
     "task_run": READ, "task_status": READ, "task_cancel": LIMITED_WRITE,    # recipes only read
     # trust, personality, desktop, research
     "audit_today": READ, "profile_set": LIMITED_WRITE,
@@ -61,6 +63,7 @@ CLASSES = {
     "screen_describe": CONFIRM,  # the picture leaves the PC (Claude): a card for every single one
     "window_arrange": LIMITED_WRITE,
     "script_run": CONFIRM, "script_list": READ,
+    "pc_command": CONFIRM,     # PowerShell on the user's PC through the agent (Jarvis on the server)
     "research_save": LIMITED_WRITE, "phone_notify": LIMITED_WRITE, "day_prep": READ,
     "watch_add": LIMITED_WRITE, "watch_list": READ, "watch_remove": LIMITED_WRITE,
     "plan_create": LIMITED_WRITE, "plan_list": READ, "plan_check": LIMITED_WRITE,
@@ -128,6 +131,8 @@ _EFFECT = {
     "memory_forget": ("Erinnerung vergessen", "Gedächtnis", "Der Eintrag wandert in den Papierkorb (30 Tage wiederherstellbar)."),
     "mail_draft": ("Mail-Entwurf anlegen", "Ordner Entwürfe in Ihrem Postfach", "Nur ein Entwurf — gesendet wird nichts."),
     "script_run": ("Freigegebenes Skript ausführen", "Ihr PC", "Nur ein Skript aus Ihrer Freigabeliste, mit Zeitlimit."),
+    "pc_command": ("Befehl auf Ihrem PC ausführen", "Ihr Windows-PC (PowerShell über den PC-Agenten)",
+                   "Läuft genau einmal auf Ihrem PC; die Ausgabe kommt gekürzt zurück."),
     "pi_run": ("Befehl auf dem Pi ausführen", "Raspberry Pi (ssh)", "Läuft genau einmal auf dem Pi; Ausgabe kommt gekürzt zurück."),
     "update_install": ("Update installieren", "das Gerät im Ziel", "Das Gerät kann dabei kurz neu starten oder aussetzen."),
     "screen_describe": ("Bildschirmfoto an Claude schicken", "das aktive Fenster (oder der ganze Bildschirm)",

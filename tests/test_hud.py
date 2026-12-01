@@ -112,5 +112,28 @@ class BusyRun(unittest.TestCase):
         self.assertTrue(runtime.cancelled_since(mark))
 
 
+class ClaudeMusicIsNotAnnounced(unittest.TestCase):
+    """27.11.2026: Claude started the liked songs and said so — he hears the music anyway."""
+    def quiet(self, ev, tools):
+        out = []
+        server.Handler._music_quiet(ev, tools, out.append)
+        return out == [{"t": "quiet"}]
+
+    def test_music_start_through_claude_is_shown_not_spoken(self):
+        tools = [("mcp__jarvis__music", {"action": "liked"})]
+        # Claude's stream: the result has no tool name, the last call names it
+        self.assertTrue(self.quiet(dict(t="tool", phase="result", ok=True, name="",
+                                        text="Ihre Lieblingssongs laufen jetzt im Wohnzimmer."), tools))
+
+    def test_failures_and_other_tools_are_spoken(self):
+        tools = [("mcp__jarvis__music", {"action": "liked"})]
+        self.assertFalse(self.quiet(dict(t="tool", phase="result", ok=True, name="",
+                                         text="Spotify hat die Lieblingssongs nicht gestartet."), tools))
+        self.assertFalse(self.quiet(dict(t="tool", phase="result", ok=False, name="",
+                                         text="Ihre Lieblingssongs laufen."), tools))
+        self.assertFalse(self.quiet(dict(t="tool", phase="result", ok=True, name="",
+                                         text="Erledigt."), [("mcp__jarvis__home_control", {})]))
+
+
 if __name__ == "__main__":
     unittest.main()

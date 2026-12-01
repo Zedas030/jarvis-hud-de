@@ -67,13 +67,18 @@ def forget():
 
 
 def speaker(name):
-    """The speaker entity for a room from config/home.json → speakers: the Echo (notify.alexa_media_*) if
-    one is there, else the room's player (a Sonos). "" when the room has none."""
+    """The speaker entity for a room from config/home.json → speakers: the soundbar when the room says
+    "voice": "soundbar" and it answers (soundbar.py, 26.11.2026), else the Echo (notify.alexa_media_*) if one is
+    there, else the room's player (a Sonos). "" when the room has none."""
     name = (name or "").strip().lower()
     if not name:
         return ""
     for key, sp in (profile.ha("speakers", {}) or {}).items():
         if key.lower() == name and isinstance(sp, dict):
+            if sp.get("voice") == "soundbar":
+                import soundbar
+                if soundbar.configured() and soundbar.available():
+                    return soundbar.ID
             return sp.get("notify") or sp.get("player") or ""
     return ""
 

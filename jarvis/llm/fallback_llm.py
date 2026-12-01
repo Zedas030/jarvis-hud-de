@@ -363,7 +363,7 @@ def _turn(name, messages, tools, mcp, usage, model=None):
             result = run_tool(mcp, tname, args) if tname in allowed else f"Unbekanntes Werkzeug {tname}."
             usage["tool_result_chars"] += len(result)
             yield dict(t="tool", phase="result", ok=not result.startswith(("Werkzeugfehler", "Bestätigung")),
-                       name=f"mcp__jarvis__{tname}")
+                       name=f"mcp__jarvis__{tname}", text=str(result)[:300])
             messages.append({"role": "tool", "tool_call_id": c.get("id") or f"call_{rnd}_{i}",
                              "name": tname, "content": result})
 

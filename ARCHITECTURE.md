@@ -82,11 +82,11 @@ via `Path(__file__).resolve().parents[2]`, never via their own folder.
 | Area | Modules |
 |---|---|
 | Core (`jarvis/core`) | `server.py` (root), `router.py`, `runtime.py`, `commands.py`, `events.py`, `scheduler.py`, `background.py`, `hostos.py` (what differs between Windows and Linux, PORTING.md), `jarvis_log.py` (JSON log, warnings counted), `metrics.py` (registry behind `/metrics`) |
-| Tools | `jarvis_mcp.py` (MCP server; `call_tool` = dispatch, `handle_call` = policy wrapper) |
+| Tools | `jarvis_mcp.py` (MCP server; `call_tool` = dispatch, `handle_call` = policy wrapper), `golf_training.py` (the Trackman coach's summary sent from the PC, spoken locally) |
 | Safety | `policy.py`, `audit.py`, `emergency.py`, `privacy.py`, `proposals.py`, `content_guard.py` (keys and tokens are cut out of every tool result before the model sees it; phrases addressed to an assistant in foreign content are named and logged), `data_flows.py` (one list of every destination outside the house: who gets what, which setting turns it off; answers "Welche Daten gehen in die Cloud?" locally and generates `docs/datenfluesse.md`) |
-| Memory | `memory.py` (vault, graph, diary), `memory_tools.py` (provenance, forget, export, backup), `answer_cache.py`, `learning.py` |
-| Voice engine | `voice_engine.py` (one Session per microphone: state machine IDLE→LISTENING→THINKING→SPEAKING→INTERRUPTED/RESUMING, adaptive endpoint, barge-in classification, resume at sentence start, the spoken part into the window), `voice_ws.py` (WebSocket 127.0.0.1:8724, 16-kHz frames in, 24-kHz PCM + JSON events out), `voice_vad.py` (Silero VAD v5 via onnxruntime, energy fallback), `voice_endpoint.py` (completeness rules, learned wait, turn-model hook), `voice_stt.py` (partials and finals on the faster-whisper model), `voice_tts.py` (sentence splitter, per-sentence synthesis kept for resume), `voice_dsp.py` (resample, fades, decoder, echo guard, delay estimate), `voice_wake.py`, `wake_learn.py` (a "Stopp" right after a satellite woke up with nothing to stop = a false wake-up: log, clips as counter-examples for the wake word training, proposal to lower the sensitivity), `voice_state.py`, `voice_metrics.py` (jsonl + `/metrics`), `voice_config.py` (`config/voice.yaml`); the browser side is `ui/voice-client.js` |
-| Voice | `voice.py`, `tts_chain.py`, `local_tts_server.py`, `wakeword.py`, `ambience.py` (music/sport/TV playing, from Home Assistant), `pronounce.py`, `sonos.py` (a device's answers as a Home Assistant announcement on a Sonos; clip server on the LAN), `alexa_voice.py` (a device's answers read aloud by an Echo, sentence after sentence) |
+| Memory | `memory.py` (vault, graph, diary), `memory_index.py` (FTS5 over notes and every exchange), `memory_vec.py` (embeddings of the same rows via local Ollama, merged into memory_search), `day_digest.py` (nightly: each finished day's conversations as a few points in vault/Tagesrueckblicke, read by episodes), `memory_tools.py` (provenance, forget, export, backup), `answer_cache.py`, `learning.py` |
+| Voice engine | `voice_engine.py` (one Session per microphone: state machine IDLE→LISTENING→THINKING→SPEAKING→INTERRUPTED/RESUMING, adaptive endpoint, barge-in classification, resume at sentence start, the spoken part into the window), `voice_ws.py` (WebSocket 127.0.0.1:8724, 16-kHz frames in, 24-kHz PCM + JSON events out), `voice_vad.py` (Silero VAD v5 via onnxruntime, energy fallback), `voice_endpoint.py` (completeness rules, learned wait, turn-model hook), `voice_stt.py` (partials and finals on the faster-whisper model), `voice_tts.py` (sentence splitter, per-sentence synthesis kept for resume), `voice_dsp.py` (resample, fades, decoder, echo guard, delay estimate), `voice_wake.py`, `heard_learn.py` (at night: short requests Claude had to answer that sound like a sentence the router answered locally → a heard.json proposal), `wake_learn.py` (a "Stopp" right after a satellite woke up with nothing to stop = a false wake-up: log, clips as counter-examples for the wake word training, proposal to lower the sensitivity), `voice_match.py` (speaker check on what the satellites hear: WeSpeaker embedding against Nutzer' profile, a voice that is not his is dropped before the model), `voice_state.py`, `voice_metrics.py` (jsonl + `/metrics`), `voice_config.py` (`config/voice.yaml`); the browser side is `ui/voice-client.js` |
+| Voice | `voice.py`, `tts_chain.py`, `local_tts_server.py`, `wakeword.py`, `ambience.py` (music/sport/TV playing, from Home Assistant), `pronounce.py`, `sonos.py` (a device's answers as a Home Assistant announcement on a Sonos; clip server on the LAN), `alexa_voice.py` (a device's answers read aloud by an Echo, sentence after sentence), `notice_voice.py` (a notice no HUD tab read out within a few seconds is said by the server on the room's speaker) |
 | Personality | `personality.py` |
 | Proactive mode | `proactive.py` (triggers arrival/morning/instant/evening, briefing within a time budget, worded by Claude with a fixed fallback, no repeats by fingerprint, feedback, history; feature flag in `config/proactive.yaml`), `quiet_rules.py` (pure quiet rules), `proactive_sources.py` (one function per source, skipped when it fails), `proactive_config.py` (YAML loader), `mic_use.py` (programs using the PC microphone, Windows registry). When on, it takes over the welcome (`away_check`), the morning briefing (`morning_echo`) and DWD warnings (`weather_alerts`) |
 | Proactive | `watchers.py`, `scheduler.py`, `homelab_watch.py`, `briefing.py`, `energy_coach.py` (solar surplus advice, learns the plugs), `away_check.py` (what still runs after leaving home → proposal), `homelab_review.py` (Sunday homelab report), `weather_alerts.py` (DWD warnings), `morning_echo.py` (morning briefing on the living-room Echo, in watchers.py), `house_habits.py` (habits from the HA history → routine proposals, lights left on) |
@@ -102,7 +102,7 @@ via `Path(__file__).resolve().parents[2]`, never via their own folder.
 | Resources | `resources.py` (VRAM budget, unload/pause rules, Ollama model choice) |
 | Context | `context.py` (sources with timeout, TTL cache, age and trust; local day overview) |
 | Tasks | `tasks.py` (recipes of checked steps, persisted state, cancel, report) |
-| Memory intelligence | `memory_intel.py` (duplicates, conflicts, links), `skill_factory.py` (draft → card → versioned rule) |
+| Memory intelligence | `memory_intel.py` (duplicates, conflicts, links), `skill_factory.py` (draft → live after 2× or card → versioned rule; his own words) |
 | Forecasts | `monitoring.py` (daily values, linear forecast, recurring faults) |
 | Documents | `docsearch.py` (SQLite FTS5 index of shared folders, PDF via pypdf) |
 | Vision | `vision.py` (one screenshot → Claude without tools, card per picture) |
@@ -116,6 +116,28 @@ via `Path(__file__).resolve().parents[2]`, never via their own folder.
 | Focus | `focus.py` (focus sessions: notices held, playlist, distraction hint from the active window, summary) |
 | Self-check | `selfcheck.py` (a rephrased question within seconds = a miss of the first answer; feeds reflection and the report) |
 | Voice by the hour | `daytime.py` (late: softer and slower; night: `[whispers]`; "Flüstermodus an/aus") |
+
+## Server and PC (`pc_link.py`, `agent/pc_agent.py`)
+
+Jarvis can live on a Linux server while the user's Windows PC stays what he sits at. `JARVIS_PC` decides:
+`local` (default, everything in one process on the PC), `remote` (server), `off`.
+
+- Functions that touch the PC are marked `@pc_link.on_pc("name", offline=…)` where they are defined
+  (`pc.py`, `desktop.py`, `vision.py`, `docsearch.py`, `listen_duck.py`, `resources.py`, `infra.py`,
+  `jarvis_mcp.py`). In `local` mode the decorator does nothing. In `remote` mode the call travels to the PC
+  agent and the `offline` value answers while the PC is off ("Der PC ist aus, Sir.").
+- The agent (`agent/pc_agent.py`) is the same code base started on the PC. It opens an SSH tunnel to the
+  server and connects through it to the server's link port (127.0.0.1:8740, HMAC handshake with
+  `JARVIS_PC_TOKEN`, length-prefixed JSON frames). The tunnel also brings the HUD (8720) and the voice
+  engine (8724) to the PC's localhost and hands the PC's GPU voice (8730) and Ollama (11434) to the server.
+- Once a second the agent reports state (`pc_audio`, `mic_use`, `gpu`, `stt_gpu`, `tts_ready`); the server
+  reads it with `pc_link.state()` — no round trip for things asked many times a second.
+- Whisper: `voice.whisper_run()` is the one path for all listeners. PC on with a GPU model: the audio goes to
+  the agent (`voice.whisper_pcm`); otherwise, or after `JARVIS_PC_STT_TIMEOUT`, the server's CPU model.
+- Jarvis' child processes (the MCP tool server) have no link of their own; they ask the server process over
+  `/api/pc/call` and `/api/pc/state` (local only, same token as the confirmation gate).
+- In `remote` mode the tool group `pc` carries `pc_command` (PowerShell on the PC through the agent, always a
+  confirmation card) instead of the server's own shell.
 
 ## Data
 

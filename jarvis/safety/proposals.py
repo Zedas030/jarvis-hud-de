@@ -22,6 +22,8 @@ Kinds and what accepting does:
               sensitivity in Home Assistant one step down
   habit       a question the user asks at the same time of day (user_habits.py) -> a job that says
               the answer by itself or fetches it into the cache beforehand
+  heard       a mishearing that sent a simple command to Claude (heard_learn.py) -> one line in
+              config/heard.json, so the transcript is put right before the router reads it
 
 Stored in its own file (JARVIS_PROPOSALS), not in state.json, because both the
 server and jarvis_mcp.py (a separate process) write it. Proposals expire after
@@ -37,7 +39,8 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parents[2]      # the repository (this file: jarvis/<group>/)
 PATH = pathlib.Path(os.environ.get("JARVIS_PROPOSALS", ROOT / "logs" / "proposals.json"))
 DAYS = int(os.environ.get("JARVIS_PROPOSAL_DAYS", "7"))
-KINDS = ("rules", "routine", "reminder", "idea", "skill", "calendar", "switch_off", "habit", "restart", "wake_sensitivity")
+WHY_CHARS = int(os.environ.get("JARVIS_PROPOSAL_WHY_CHARS", "140") or 140)   # reason per line in the context
+KINDS = ("rules", "routine", "reminder", "idea", "skill", "calendar", "switch_off", "habit", "restart", "wake_sensitivity", "heard")
 _LOCK = threading.Lock()
 
 
@@ -132,6 +135,9 @@ def describe(p):
         return (f"Aktivierungswort am Satelliten {pl.get('room', '?')} unempfindlicher stellen: von "
                 f"{wake_learn.LEVEL_DE.get(pl.get('from'), '?')} auf {wake_learn.LEVEL_DE.get(pl.get('option'), '?')}. "
                 "Löst seltener falsch aus, überhört „Jarvis“ aus der Ferne eher.")
+    if p["kind"] == "heard":
+        import heard_learn
+        return heard_learn.describe(pl)
     if p["kind"] == "skill":
         import learning
         import skill_factory
@@ -144,12 +150,22 @@ def describe(p):
     return f"Als gewünschte Fähigkeit vormerken (bauen müssen Sie sie in Claude Code): {p['title']}"
 
 
+def _short(text, limit=None):
+    limit = limit or WHY_CHARS
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0] + " …"
+
+
 def block():
     """Context for the next turn: what is waiting for the user's yes or no."""
     items = pending()
     if not items:
         return ""
-    rows = "\n".join(f"- {p['id']}: {p['title']} — {p['why']}" for p in items[:4])
+    # every open proposal, newest first, each in one short line (Nutzer, 26.11.2026: "alle zeigen"). Before, only
+    # the four oldest were listed with their full reasons, and the context cut the block at 900 characters, so new
+    # proposals never came up and the instruction below was lost. The card shows the details.
+    items = sorted(items, key=lambda p: p.get("created", 0), reverse=True)
+    rows = "\n".join(f"- {p['id']}: {p['title']} — {_short(p['why'])}" for p in items)
     return ("Offene Vorschläge von dir (warten auf den User):\n" + rows +
             "\nSagt der User ja oder fragt danach: erst auf Deutsch erklären, was passiert und warum, dann "
             "proposal_accept mit id und begruendung. Bei nein: proposal_decline. Nicht von selbst aufdrängen, "
@@ -199,6 +215,9 @@ def accept(pid, internal=None):
     elif p["kind"] == "wake_sensitivity":
         import wake_learn
         result = wake_learn.apply(pl)
+    elif p["kind"] == "heard":
+        import heard_learn
+        result = heard_learn.apply(pl)
     else:
         result = "Vorgemerkt."
     resolve(pid, "accepted")

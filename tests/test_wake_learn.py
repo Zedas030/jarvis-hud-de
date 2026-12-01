@@ -1,7 +1,8 @@
-"""wake_learn: a "Stopp" right after a satellite woke up, with nothing to stop, is a false wake-up — and only that."""
+"""wake_learn: "Jarvis" again right after a satellite woke up is a false wake-up; a "Stopp" only cancels (27.11.2026)."""
 import json
 import os
 import sys
+import threading
 import time
 import unittest
 import unittest.mock
@@ -79,42 +80,54 @@ class Base(unittest.TestCase):
 
 
 class FalseWake(Base):
-    def test_stop_after_a_wake_with_nothing_to_stop(self):
+    def test_the_name_again_after_a_wake_with_nothing_to_stop(self):
         self.ring = SECOND * 4
         with unittest.mock.patch.object(wake_learn, "_context", return_value={
                 "ambience": "tv", "players": ["Fire TV"], "pc_audio": True, "sensitivity": "Very sensitive"}):
             self.wake()
-        self.hear("Stopp.")
-        self.ask("Stopp.", "quiet")
+        self.hear("Jarvis.")
+        self.ask("Jarvis.", "quiet")
         (e,) = self.log()
-        self.assertEqual((e["kind"], e["confirmed"], e["satellite"], e["room"]), ("stopp", True, SAT, "wohnzimmer"))
+        self.assertEqual((e["kind"], e["confirmed"], e["satellite"], e["room"]), ("again", True, SAT, "wohnzimmer"))
         self.assertEqual((e["ambience"], e["players"], e["pc_audio"], e["sensitivity"]),
                          ("tv", ["Fire TV"], True, "Very sensitive"))
-        self.assertNotIn("Stopp", json.dumps({k: v for k, v in e.items() if k != "kind"}))   # never the words
+        self.assertNotIn("Jarvis", json.dumps({k: v for k, v in e.items() if k != "kind"}))   # never the words
         after, trigger = sorted(e["clips"])
-        self.assertTrue(after.endswith("-stopp-after.wav") and trigger.endswith("-stopp-trigger.wav"))
+        self.assertTrue(after.endswith("-again-after.wav") and trigger.endswith("-again-trigger.wav"))
         self.assertEqual((wake_learn.CLIPS / after).stat().st_size, 44 + len(SECOND) * 3)
         self.assertEqual((wake_learn.CLIPS / trigger).stat().st_size, 44 + len(SECOND) * 4)
 
-    def test_every_stop_phrase_and_a_stop_behind_tv_words(self):
-        for text, status in (("Hör auf!", "quiet"), ("Schon gut, Jarvis.", "quiet"),
-                             ("And he runs it in for the touchdown. Stopp!", "ignored")):
+    def test_a_stop_only_cancels(self):
+        """Nutzer, 27.11.2026: he woke Jarvis himself, changed his mind, said "Stopp" — no mistake."""
+        self.ring = SECOND * 4
+        for text in ("Stopp.", "Hör auf!", "Schon gut, Jarvis.", "Nein, stopp.", "Abbrechen"):
             self.wake()
             self.hear(text)
-            self.ask(text, status)
-        self.assertEqual([(e["kind"], e["confirmed"]) for e in self.log()], [("stopp", True)] * 3)
+            self.ask(text, "quiet")
+        self.assertEqual(self.log(), [])
+        self.assertFalse(list(wake_learn.CLIPS.glob("*.wav")) if wake_learn.CLIPS.exists() else [])
+        self.assertIn("Notiert", router.run_local("Fehlalarm"))   # saying so still marks it
+        self.assertEqual([(e["kind"], e["confirmed"]) for e in self.log()], [("marked", True)])
 
-    def test_a_stop_that_cut_off_an_answer_is_a_real_stop(self):
-        self.wake(stopped=["media_player.schlafzimmer"])
-        self.hear("Stopp.")
-        self.ask("Stopp.", "quiet")
+    def test_a_stop_behind_tv_words_is_only_suspected(self):
+        text = "And he runs it in for the touchdown. Stopp!"
+        self.wake()
+        self.hear(text)
+        self.ask(text, "ignored")
+        self.assertEqual([(e["kind"], e["confirmed"], e["clips"]) for e in self.log()], [("ignored", False, [])])
+
+    def test_the_name_that_cut_off_an_answer_is_a_real_stop(self):
+        for text in ("Jarvis.", "Stopp."):
+            self.wake(stopped=["media_player.schlafzimmer"])
+            self.hear(text)
+            self.ask(text, "quiet")
         self.assertEqual(self.log(), [])
 
     def test_a_real_request_is_no_false_wake(self):
         self.wake()
         self.hear("Wie wird das Wetter morgen?")
         self.ask("Wie wird das Wetter morgen?", "ok")
-        self.ask("Stopp.", "quiet")          # a later stop without a new wake-up belongs to nothing
+        self.ask("Jarvis.", "quiet")         # a later name without a new wake-up belongs to nothing
         self.assertEqual(self.log(), [])
 
     def test_a_request_between_wake_and_stop(self):
@@ -135,16 +148,23 @@ class FalseWake(Base):
         self.wake()
         p = wake_learn._PENDING[SAT]
         p["at"] -= wake_learn.WINDOW_S + 1
-        self.ask("Stopp.", "quiet")
+        self.ask("Jarvis.", "quiet")
         self.assertEqual(self.log(), [])
 
     def test_hush_never_reported_is_only_suspected(self):
         with unittest.mock.patch.object(satellite_quiet, "ENABLED", False):
             ha_events._satellite(change(SAT, "idle", "listening"))
-        self.hear("Stopp.")
-        self.ask("Stopp.", "quiet")
+        self.hear("Jarvis.")
+        self.ask("Jarvis.", "quiet")
         (e,) = self.log()
-        self.assertEqual((e["kind"], e["confirmed"]), ("stopp", False))
+        self.assertEqual((e["kind"], e["confirmed"]), ("again", False))
+
+    def test_old_stop_lines_are_no_longer_counted(self):
+        wake_learn.LOG.parent.mkdir(parents=True, exist_ok=True)
+        old = {"ts": time.time() - 60, "kind": "stopp", "confirmed": True, "satellite": SAT, "wake": 1}
+        wake_learn.LOG.write_text(json.dumps(old) + "\n", encoding="utf-8")
+        self.assertEqual(wake_learn.entries(), [])
+        self.assertIn("keine Fehlauslösung", router.run_local("Wie oft wurdest du falsch ausgelöst?"))
 
     def test_nobody_said_anything_is_suspected_with_audio(self):
         self.wake(BED)
@@ -164,24 +184,24 @@ class FalseWake(Base):
     def test_trigger_clip_only_in_the_pc_room(self):
         self.ring = SECOND * 4
         self.wake(BED)
-        self.hear("Stopp.")
-        self.ask("Stopp.", "quiet")
+        self.hear("Jarvis.")
+        self.ask("Jarvis.", "quiet")
         (e,) = self.log()
         self.assertEqual([c.rsplit("-", 1)[-1] for c in e["clips"]], ["after.wav"])
 
     def test_switched_off(self):
         with unittest.mock.patch.object(wake_learn, "ENABLED", False):
             self.wake()
-            self.hear("Stopp.")
-            self.ask("Stopp.", "quiet")
+            self.hear("Jarvis.")
+            self.ask("Jarvis.", "quiet")
         self.assertEqual(self.log(), [])
 
 
 class Sensitivity(Base):
     def false_wake(self):
         self.wake()
-        self.hear("Stopp.")
-        self.ask("Stopp.", "quiet")
+        self.hear("Jarvis.")
+        self.ask("Jarvis.", "quiet")
 
     def test_proposal_after_three_in_a_week_and_only_once(self):
         self.false_wake()
@@ -236,8 +256,8 @@ class Telling(Base):
     def test_router_answers_locally(self):
         self.assertIn("keine Fehlauslösung", router.run_local("Wie oft wurdest du falsch ausgelöst?"))
         self.wake()
-        self.hear("Stopp.")
-        self.ask("Stopp.", "quiet")
+        self.hear("Jarvis.")
+        self.ask("Jarvis.", "quiet")
         self.wake()
         self.hear("")
         out = router.run_local("Wie viele Fehlauslösungen gab es?")
@@ -255,8 +275,8 @@ class Telling(Base):
         self.ring = SECOND * 4
         for _ in range(2):
             self.wake()
-            self.hear("Stopp.")
-            self.ask("Stopp.", "quiet")
+            self.hear("Jarvis.")
+            self.ask("Jarvis.", "quiet")
             time.sleep(1.1)                    # clip names carry the second
         self.wake()
         self.hear("")
@@ -269,9 +289,146 @@ class Telling(Base):
         wake_learn.CLIPS.mkdir(parents=True, exist_ok=True)
         with unittest.mock.patch.object(wake_learn, "KEEP", 2):
             for i in range(4):
-                (wake_learn.CLIPS / f"2026010{i}-000000-x-stopp-after.wav").write_bytes(b"x")
+                (wake_learn.CLIPS / f"2026010{i}-000000-x-again-after.wav").write_bytes(b"x")
             wake_learn._prune()
         self.assertEqual(sorted(f.name[:8] for f in wake_learn.CLIPS.glob("*.wav")), ["20260102", "20260103"])
+
+
+
+class Marked(Base):
+    """'Jarvis, Fehlalarm' with the next request: the wake-up before it was a false one (23.11.2026)."""
+
+    def say(self, text, status="ok"):
+        """One whole request at the satellite: wake-up, words, answer."""
+        self.wake()
+        self.hear(text)
+        out = router.run_local(text) if status == "ok" and wake_learn.is_mark(text) else None
+        self.ask(text, status)
+        return out
+
+    def test_a_real_looking_request_marked_afterwards(self):
+        self.ring = SECOND * 6
+        self.say("Mach das Licht im Flur aus.")         # the TV said something that sounded like a request
+        self.assertEqual(self.log(), [])
+        out = self.say("Jarvis, Fehlalarm.")
+        self.assertIn("Notiert", out)
+        self.assertIn("Wohnzimmer", out)
+        (e,) = self.log()
+        self.assertEqual((e["kind"], e["confirmed"]), ("marked", True))
+        self.assertEqual(len(e["clips"]), 2)              # what came after, and the PC's last seconds before
+        self.assertIn("schon", self.say("Fehlalarm."))    # the "Fehlalarm" request itself is never the target
+        self.assertEqual(len(self.log()), 1)
+
+    def test_a_suspected_one_counts_once_as_confirmed(self):
+        self.wake()
+        self.hear("")                                     # nobody said anything: suspected
+        self.say("Das war eine Fehlauslösung.")
+        es = wake_learn.entries()
+        self.assertEqual([(e["kind"], e["confirmed"]) for e in es], [("marked", True)])
+        self.assertEqual(len(list(wake_learn.CLIPS.glob("*.wav"))), 1)   # the same clip, not a copy
+        self.assertIn("1 sichere Fehlauslösung (Wohnzimmer 1) und 0 vermutete",
+                      router.run_local("Wie oft wurdest du falsch ausgelöst?"))
+
+    def test_marked_ones_lead_to_the_proposal(self):
+        for _ in range(3):
+            self.say("Wie spät ist es?")
+            self.say("Fehlalarm")
+        (prop,) = proposals.pending()
+        self.assertEqual(prop["payload"]["option"], "Moderately sensitive")
+
+    def test_the_ways_to_say_it(self):
+        for text in ("Fehlalarm", "Jarvis Fehlalarm", "Letzte Eingabe war Fehlauslösung",
+                     "Stopp, das war Gefehlinformation, du hast dich wieder falsch ausgelöst.",
+                     "Du bist eben grundlos angesprungen", "Das war ein Fehlalarm, Jarvis"):
+            self.assertTrue(wake_learn.is_mark(text), text)
+        for text in ("Wie oft wurdest du falsch ausgelöst?", "Wie viele Fehlauslösungen gab es?",
+                     "Der Rauchmelder in der Küche hatte heute morgen einen Fehlalarm ausgelöst",
+                     "Was ist eine Fehlauslösung?", "Mach das Licht aus"):
+            self.assertFalse(wake_learn.is_mark(text), text)
+
+    def test_nothing_to_mark(self):
+        self.assertIn("keine Auslösung", router.run_local("Fehlalarm"))
+
+    def test_too_long_ago(self):
+        self.say("Mach das Licht aus.")
+        later = time.time() + wake_learn.MARK_S + 5
+        self.assertIn("keine Auslösung", wake_learn.mark(now=later))
+
+    def test_a_microphone_jarvis_opened_is_no_target(self):
+        wake_learn.opened(SAT)                            # Jarvis asked back and opened the microphone himself
+        self.say("Ja, bitte.")
+        self.assertIn("keine Auslösung", wake_learn.mark())
+
+
+class SecondJarvis(Base):
+    """Nutzer, 26.11.2026: "Jarvis" said again while the satellite listens stops it on the device."""
+
+    def stop_on_device(self, sat=SAT, spoke=True):
+        """The firmware's voice_assistant.stop: listening -> idle, nothing reaches /api/hear."""
+        with unittest.mock.patch.object(wake_learn, "_vad_heard", return_value=spoke), \
+                unittest.mock.patch.object(threading, "Thread", Inline):
+            ha_events._satellite(change(sat, "listening", "idle"))
+
+    def test_a_second_jarvis_is_a_confirmed_false_wake(self):
+        self.wake()
+        self.stop_on_device()
+        (e,) = self.log()
+        self.assertEqual((e["kind"], e["confirmed"], e["clips"]), ("again", True, []))
+        self.assertIn("schon", router.run_local("Fehlalarm"))     # no need to say it any more
+
+    def test_no_speech_until_the_timeout_is_only_suspected(self):
+        self.wake()
+        self.stop_on_device(spoke=False)
+        self.assertEqual([(e["kind"], e["confirmed"]) for e in self.log()], [("silent", False)])
+
+    def test_ha_cannot_tell_then_the_time_decides(self):
+        t0 = time.time()
+        for after, kind in ((5.2, "silent"), (3.0, "again"), (12.0, "again")):
+            self.wake()
+            wake_learn._PENDING[SAT]["at"] = t0 - after
+            with unittest.mock.patch.object(wake_learn, "_vad_heard", side_effect=OSError("no HA")):
+                wake_learn.ended(SAT, now=t0)
+        self.assertEqual([e["kind"] for e in self.log()], ["silent", "again", "again"])
+
+    def test_a_normal_run_and_a_heard_one_are_left_alone(self):
+        self.wake()
+        self.hear("Wie spät ist es?")
+        self.ask("Wie spät ist es?", "ok")
+        self.stop_on_device()                  # idle after processing never comes as listening -> idle anyway
+        self.wake()
+        self.hear("")                          # HA's own end: the audio arrived, counted once as silent
+        self.stop_on_device()
+        self.assertEqual([e["kind"] for e in self.log()], ["silent"])
+
+    def test_a_wake_that_cut_off_an_answer(self):
+        self.wake(stopped=["soundbar.samsung"])
+        self.stop_on_device()
+        self.assertEqual(self.log(), [])
+
+    def test_the_name_alone_as_text(self):
+        with unittest.mock.patch.object(satellite_quiet, "hush", return_value=[]):
+            self.assertEqual(str(router.run_local("Jarvis.")), "Ich war schon still.")
+        self.assertIn("Uhr", str(router.run_local("Jarvis, wie spät ist es?")))   # a request is no stop
+        for text, status in (("Jarvis.", "quiet"), ("Hey Jarvis, Jarvis!", "quiet"),
+                             ("Und dann kommt es eine Liste. Jarvis.", "ignored")):
+            self.wake()
+            self.hear(text)
+            self.ask(text, status)
+        self.assertEqual([(e["kind"], e["confirmed"]) for e in self.log()], [("again", True)] * 3)
+        self.wake()
+        self.hear("Mach das Licht an, Jarvis.")
+        self.ask("Mach das Licht an, Jarvis.", "ok")
+        self.assertEqual(len(self.log()), 3)
+
+
+class Inline:
+    """threading.Thread that runs at once (the HA event loop thread of satellite_quiet)."""
+
+    def __init__(self, target=None, args=(), **_):
+        self.target, self.args = target, args
+
+    def start(self):
+        self.target(*self.args)
 
 
 if __name__ == "__main__":

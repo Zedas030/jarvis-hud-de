@@ -266,6 +266,22 @@ class RoomVoiceLoop(unittest.TestCase):
         self.assertNotIn("spoken_on", out)
         self.assertTrue(out["text"].startswith("Guten Abend, Sir."))
 
+    def test_soundbar_fails_the_echo_says_it(self):
+        """27.11.2026 08:52: the bar did not start, the Voice PE has no voice — the answer was lost. Now the room's
+        Echo stands in."""
+        import alexa_voice
+        import soundbar
+        import whereabouts
+        FakeRun.events = self.ANSWER
+        self.fail_on = {0}
+        echo, got = "notify.alexa_media_echo_wohnzimmer", []
+        with unittest.mock.patch.object(remote_ask, "room_speaker", return_value=soundbar.ID),                 unittest.mock.patch.object(whereabouts, "speaker", return_value=echo),                 unittest.mock.patch.object(alexa_voice, "is_alexa", side_effect=lambda eid: eid == echo),                 unittest.mock.patch.object(alexa_voice, "say", side_effect=lambda eid, text: got.append((eid, text))):
+            out = remote_ask.ask("Wie warm ist es?", self.port, "tok", room="Wohnzimmer", speak=True)
+        self.assertEqual(out.get("spoken_on"), "Sonos Schlafzimmer")    # label() is faked: someone said it all
+        self.assertEqual(" ".join(t for _, t in got),
+                         "Guten Abend, Sir. Im Schlafzimmer sind es einundzwanzig Grad. Das Fenster ist zu.")
+        self.assertEqual(self.said, [])
+
     def test_card_note_is_said_too(self):
         FakeRun.events = [{"t": "confirm", "id": "abc"}, {"t": "delta", "text": "Nicht eingetragen."}, {"t": "complete"}]
         out = remote_ask.ask("Trag Zahnarzt ein", self.port, "tok", room="Schlafzimmer", speak=True)
@@ -367,7 +383,8 @@ class HearEndpoint(AskEndpoint):
         super().setUp()
         self.heard, self.warmed = [], []
         self._hear, self._warm = remote_ask.hear, remote_ask.warm
-        remote_ask.hear = lambda pcm: self.heard.append(pcm) or {"text": "Licht aus", "status": "ok", "ms": 90}
+        # cut: HA stopped listening (?cut=1), passed on since 26.11.2026 (remote_ask.hear, voice_match)
+        remote_ask.hear = lambda pcm, cut=False: self.heard.append(pcm) or {"text": "Licht aus", "status": "ok", "ms": 90}
         remote_ask.warm = lambda: self.warmed.append(1)
 
     def tearDown(self):

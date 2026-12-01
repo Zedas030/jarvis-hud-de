@@ -40,7 +40,16 @@ automation "Musik wandert mit" moves a song onto the bedroom Sonos, it fires `ja
 `media_player.play_media` (`enqueue: add`) once that speaker plays that very track. Nothing else: no
 start, stop, volume or other speaker. The event comes from HA with the admin token's subscription; the
 player must be a `media_player.` and the track a plain `spotify:track:` URI. Every append is written to
-the HA logbook ("Jarvis Musik"), and `JARVIS_SONOS_QUEUE=0` turns it off.
+the HA logbook ("Jarvis Musik"), and `JARVIS_SONOS_QUEUE=0` turns it off. The way back (since
+27.11.2026, the user's choice): HA brings the song back onto the living-room soundbar alone and fires
+`jarvis_musik_wohnzimmer` {track}. Only if Spotify plays exactly that track without a list and it is the
+moved song or one Jarvis queued behind it, Jarvis loads the same track at the same second inside the
+playlist that played before the walk (remembered in memory for 6 h). No start, stop or volume.
+
+"… ist fertig" from Home Assistant (`watchers.appliance_done`, since 23.11.2026): the HA automation
+"Jarvis: Gerät fertig melden" fires `jarvis_geraet_fertig` {name}. Jarvis only speaks, and only for a
+name listed in `config/home.json` → `appliances`; the sentence is built from that entry, never taken
+from the event. Nothing is switched.
 
 Facts from conversations (`reflection.remember`, since 10.11.2026, the user's choice): after a
 conversation the learning loop may save up to three lasting facts the user said himself, without a
@@ -157,6 +166,17 @@ user said it himself, in the same breath. Choices only ever select among the dev
 already matched and may switch; every protection (router, PC, fridge, blocked domains) still applies.
 `skill_list` shows them; deleting the entry removes the choice.
 
+## Learned wordings and words (`learning.py`, `skill_factory.py`)
+
+Chosen by the user on 23.11.2026: a switching wording Claude resolved twice to the same devices goes
+live without a card once `skill_factory.check` passes (devices exist, domain switchable, no routine
+trigger); a failed check still makes a card. `JARVIS_SKILL_AUTO=0` restores the card for every wording.
+His own words (`words`: "Mucke" → "Musik") only rewrite what the router reads, never what goes to
+Claude; said by him they hold at once, noticed by Claude (`learn_word`, LIMITED_WRITE) from the
+second time. Words carrying the command itself ("nicht", "an", "aus", pronouns) are never learned.
+Neither can widen a protection: the router still refuses router, PC, fridge and blocked domains.
+Every change is in `config/learned.history.jsonl`; `skill_undo` / "Vergiss Gedudel" takes one back.
+
 ## Focus sessions (`focus.py`)
 
 A session holds `say` notices (shown, not spoken) — alarms and `critical` notices still ring. The
@@ -238,6 +258,25 @@ Home Assistant's voice satellite (the Voice PE) asks on the remote port with a k
 
 The server binds to `127.0.0.1` with a per-launch token, host and origin checks. Remote devices only
 via `tailscale serve` on a second local port, paired with one-time codes, keys stored as hashes.
+
+## The PC agent (`pc_link.py`, `agent/pc_agent.py`)
+
+With Jarvis on a server (`JARVIS_PC=remote`) the Windows PC runs an agent that executes what only that PC
+can do. What keeps this narrow:
+
+- **No open port on the PC, none on the LAN.** The agent dials out over SSH with the user's own key; the
+  server's link port, HUD and voice engine stay on `127.0.0.1` and reach the PC only through that tunnel.
+- **Mutual proof.** Both ends prove they hold `JARVIS_PC_TOKEN` (HMAC over fresh nonces; the token never
+  travels). It lives in the `.env` of both machines only; rotate by changing both and restarting both.
+- **A fixed list, not a shell.** The agent answers only the functions marked `@on_pc` in the code it runs;
+  the server cannot name anything else. The agent decides nothing: policy classes, confirmation cards, the
+  privacy rules and the audit log stay on the server and apply before a call leaves it.
+- **`pc_command`** (PowerShell on the PC) is class CONFIRM: a card for every single command, as the
+  built-in shell had while Jarvis ran on the PC. The server's own shell is not offered to the model.
+- **Screen and audio.** A screenshot (after its card) and the microphone audio for Whisper travel inside the
+  SSH tunnel between the user's two machines; nothing new leaves the house.
+- The relay for Jarvis' own child processes (`/api/pc/call`, `/api/pc/state`) is local-only and needs the
+  per-launch permission token, like the confirmation gate.
 
 ## Reporting
 

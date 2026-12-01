@@ -44,6 +44,7 @@ stt:
   min_chars: 2             # transcripts with fewer letters/digits are noise
   vocabulary:              # always primed into Whisper (plus WHISPER_LOCAL_PROMPT and device names from config/home.json)
     - Jarvis
+    - Luftreiniger
     - Mails
     - E-Mail
     - Posteingang

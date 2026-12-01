@@ -10,6 +10,8 @@ Jarvis ist ein selbst gehosteter Sprachassistent im Stil des Iron-Man-Computers.
 
 Das Sprachmodell ist die **Claude-Code-CLI** im Abo-Modus. Es gibt also keine API-Abrechnung pro Token. Damit das Kontingent lange reicht, beantwortet ein **lokaler Intent-Router** einfache Befehle komplett ohne LLM. Alles andere läuft als **schlanker, zustandsloser Aufruf** mit eigenem Kurz-Prompt und nur den Werkzeugen, die die Anfrage wirklich braucht.
 
+**Neu in V2.0: Jarvis läuft auf Linux.** Er ist vom Windows-PC auf einen kleinen Server umgezogen und läuft dort rund um die Uhr als Dienst `jarvis.service`. Der PC wird nur noch gebraucht, wenn man an ihm sitzt, und hängt dann über den [PC-Agenten](docs/installation.md#jarvis-auf-einem-linux-server-der-pc-als-verlängerter-arm) daran. Alle Änderungen stehen in den [Releases](https://github.com/Zedas030/jarvis-hud-de/releases).
+
 <p align="center">
   <img src="docs/screenshots/hud.png" alt="Jarvis-HUD, Ansicht Sonnenlauf" width="100%">
   <br>
@@ -52,7 +54,7 @@ Das Sprachmodell ist die **Claude-Code-CLI** im Abo-Modus. Es gibt also keine AP
 <td valign="top"><img src="docs/assets/icons/shield.svg" width="24" height="24" alt=""><br><b>Kontrolliert und ehrlich</b><br>Aktionsklassen im Code statt im Prompt, Bestätigungskarten, Schutz vor fremden Anweisungen in Mails und Webseiten, Audit-Log, Not-Aus, nur <code>localhost</code>.</td>
 </tr>
 <tr>
-<td valign="top"><img src="docs/assets/icons/desktop.svg" width="24" height="24" alt=""><br><b>PC und Windows</b><br>Lautstärke, Apps, Bildschirmsperre, Fenster anordnen, Dateien und Zwischenablage, Bildschirmtext per lokaler OCR. Spotify wird leiser, solange Jarvis zuhört oder spricht.</td>
+<td valign="top"><img src="docs/assets/icons/desktop.svg" width="24" height="24" alt=""><br><b>Server und PC</b><br>Läuft 24/7 auf Linux. Der Windows-PC hängt über den PC-Agenten daran: Lautstärke, Apps, Bildschirmsperre, Fenster anordnen, Dateien und Zwischenablage, Bildschirmtext per lokaler OCR. Spotify wird leiser, solange Jarvis zuhört oder spricht.</td>
 <td valign="top"><img src="docs/assets/icons/network.svg" width="24" height="24" alt=""><br><b>Heimnetz</b><br>Pi, NAS, FRITZ!Box, UniFi, Updates mit Freigabe-Karte, Wächter für neue Geräte. <i>„Lagebericht“</i> fasst Uptime Kuma, Sicherheitszentrale und Energie-Kreislauf zusammen.</td>
 </tr>
 </table>
@@ -113,7 +115,7 @@ Mehr dazu, inklusive Persönlichkeitsprofilen, Windows-Steuerung, 3D-Drucker, Up
 
 - **Ausfallsichere Stimme:** Jeder Anbieter ist ein Adapter. Ist einer erschöpft (Guthaben, Quota, ungültiger Key), wird er bis zum Reset übersprungen, auch über Neustarts hinweg. Bei einem vorübergehenden Fehler wechselt nur der aktuelle Satz den Anbieter, ohne hörbaren Abbruch. Das HUD zeigt den aktiven Anbieter mit Restguthaben.
 - **Sprach-Engine auf dem Server:** Silero VAD, adaptives Satzende mit Teilergebnissen von Whisper, Unterbrechen in 150 ms, Weitersprechen am Satzanfang, wenn nur „mhm“ kam. Metriken je Durchgang für Grafana, Tuning in `config/voice.yaml`.
-- **Lokal zuerst:** Spracherkennung mit Whisper (`large-v3-turbo` auf der GPU) und die GPU-Stimme laufen offline. Ab 21 Uhr leiser, in den Ruhezeiten geflüstert.
+- **Lokal zuerst:** Spracherkennung mit Whisper (`large-v3-turbo` auf der GPU des PCs, `small` auf der Server-CPU) und die lokale Stimme laufen offline; die Cloud-Erkennung über Groq (`WHISPER_CLOUD_FALLBACK`) ist freiwillig. Ab 21 Uhr leiser, in den Ruhezeiten geflüstert.
 - **Notbetrieb:** Ist das Claude-Kontingent erschöpft oder bricht ein Aufruf ab, antwortet die erste verfügbare Stufe aus **Groq → Gemini → Ollama**, mit denselben Jarvis-Werkzeugen und Bestätigungskarten. Gemini sieht nie Mail, Kalender oder Gesundheit.
 
 Details, Messwerte und das Tuning-Protokoll: [Stimme und Sprach-Engine](docs/sprache.md).
@@ -183,6 +185,9 @@ Die Regeln im Detail: [Sicherheitsmodell](docs/sicherheit.md) und [SECURITY.md](
 | `tts_chain.py` · `local_tts_server.py` | Sprachausgabe-Kette mit Adaptern, lokale GPU-Stimme in eigener Umgebung |
 | `scheduler.py` · `watchers.py` · `events.py` | Timer, Wecker, Erinnerungen; Regeln für Meldungen von selbst; Push-Kanal zum HUD |
 | `fallback_llm.py` | Notbetrieb: Ersatz-Kette Groq → Gemini → Ollama mit Jarvis-Werkzeugen |
+| `pc_link.py` · `agent/pc_agent.py` | Server und PC: markierte Funktionen laufen auf dem PC, ist er aus, sagt Jarvis das |
+| `soundbar.py` · `voice_match.py` · `heard_learn.py` | Stimme auf der Soundbar, Stimmabgleich gegen Fernseher und YouTube, Lernen aus Verhörern |
+| `memory_vec.py` · `day_digest.py` · `health_history.py` | Gedächtnis nach Bedeutung, Tagesrückblick, Gesundheit über Monate |
 | `policy.py` · `privacy.py` · `proposals.py` | Aktionsklassen, Arbeitsthemen-Filter, Vorschläge mit Karte |
 | `ui/` | HUD (Vanilla JS, 3D-Wissensgraph ohne Abhängigkeiten), 19 Layouts pro Gerät |
 
@@ -190,31 +195,36 @@ Die Regeln im Detail: [Sicherheitsmodell](docs/sicherheit.md) und [SECURITY.md](
 
 ## Schnellstart
 
-**Voraussetzungen:** Windows 11 · Python 3.12 · Node.js · ein Claude-Abo. Optional: NVIDIA-GPU (CUDA 12.8) für Whisper `large-v3-turbo` und die lokale Stimme.
+**Voraussetzungen:** Linux (gebaut für Ubuntu, auch ohne Bildschirm, Mikrofon und Grafikkarte) · Python 3.12 · Node.js · ein Claude-Abo. Ein Windows-PC ist optional: Er kommt über den PC-Agenten dazu. Jarvis nur auf einem Windows-PC zu betreiben geht weiterhin.
 
-```powershell
-# 1  Claude Code installieren und anmelden (Abo, kein API-Key)
-npm.cmd install -g @anthropic-ai/claude-code
-claude auth login
+```bash
+# 1  Pakete, Claude Code installieren und anmelden (Abo, kein API-Key)
+sudo apt install ffmpeg git rsync adb nodejs npm
+sudo npm install -g @anthropic-ai/claude-code
+claude                      # einmal anmelden; den Link im Browser eines anderen Geräts öffnen
 
-# 2  Python-Umgebung
-py -3.12 -m venv .venv
-.venv\Scripts\python.exe -m pip install -r requirements.txt
-# mit NVIDIA-GPU zusätzlich: -r requirements-gpu.txt · auf dem Windows-PC: -r requirements-windows.txt
+# 2  Python-Umgebung (uv: https://docs.astral.sh/uv/)
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -r requirements.txt
 
 # 3  Konfiguration
-copy .env.example .env                      # Werte eintragen
-copy config\home.example.json config\home.json   # HA-Entity-IDs eintragen (optional)
-mkdir vault\Erinnerungen
+cp .env.example .env && nano .env                          # Werte eintragen
+cp config/home.example.json config/home.json               # HA-Entity-IDs eintragen (optional)
+mkdir -p vault/Erinnerungen
 
-# 4  Start
-start-jarvis.bat
+# 4  Als Dienst einrichten: startet beim Booten, kommt nach einem Absturz wieder
+deploy/install-service.sh
+deploy/install-backup.sh                                   # optional: nächtliche Sicherung
 ```
 
-Alle Einstellungen stehen kommentiert in [`.env.example`](.env.example); persönliche Daten gehören ausschließlich in `.env` und `config/*.json`, beide in `.gitignore`. Autostart, lokale Stimmen (Piper, Chatterbox auf der GPU), die Tabelle der Einstellungen sowie Entwicklung und Diagnose: [Installation und Konfiguration](docs/installation.md).
+In die `.env` auf dem Server gehören mindestens `JARVIS_PC=off` (ohne PC) oder `JARVIS_PC=remote` (mit PC-Agent), `JARVIS_OPEN=0` und `WHISPER_LOCAL_DEVICE=cpu`. Danach `systemctl status jarvis`; das HUD läuft auf `http://localhost:8720` (vom PC über den SSH-Tunnel des PC-Agenten, von unterwegs über Tailscale).
 
-```powershell
-.venv\Scripts\python.exe -m unittest discover -s tests      # alle Tests: ohne Haus, Claude, Netz und Ton
+**Windows-PC anbinden (optional):** `powershell -ExecutionPolicy Bypass -File scripts\install-pc-agent.ps1`. Der Agent baut einen SSH-Tunnel zum Server auf, der PC öffnet dabei keinen Port. **Nur Windows, ohne Server:** Schritte 1 bis 3 wie unter [Installation](docs/installation.md#schnellstart), Start mit `start-jarvis.bat`.
+
+Alle Einstellungen stehen kommentiert in [`.env.example`](.env.example); persönliche Daten gehören ausschließlich in `.env` und `config/*.json`, beide in `.gitignore`. Server, PC-Agent, lokale Stimmen (Piper, Chatterbox auf der GPU), die Tabelle der Einstellungen sowie Entwicklung und Diagnose: [Installation und Konfiguration](docs/installation.md).
+
+```bash
+.venv/bin/python -m unittest discover -s tests      # alle Tests: ohne Haus, Claude, Netz und Ton
 ```
 
 ## Zugangsdaten und eigene Werte
@@ -231,7 +241,10 @@ Im Repo stehen keine echten Schlüssel, Passwörter oder Adressen. Alle Zugänge
 | Home Assistant: `HA_URL`, `HA_TOKEN`, `HA_MCP_URL` | `.env`; Entitäten für Dashboard, Räume und Geräte in `config/home.json` |
 | Mail und Kalender: `ICLOUD_USER`, `ICLOUD_APP_PASSWORD`, `MAIL_IMAP_HOST`, `MAIL_USER`, `MAIL_PASSWORD` | `.env`, bei iCloud ein App-spezifisches Passwort |
 | Heimnetz: `PIHOLE_URL`, `PIHOLE_PASSWORD`, `PROMETHEUS_URL`, `KUMA_URL`, `SYNOLOGY_*`, `UNIFI_*`, `JELLYFIN_*`, `PAPERLESS_*`, `JARVIS_PI_HOST`, `JARVIS_PI_USER` | `.env` |
+| Server und PC: `JARVIS_SERVER_SSH`, `JARVIS_PC_TOKEN` | `.env` auf Server und PC (Token auf beiden gleich); der SSH-Schlüssel bleibt in `~/.ssh` |
 | Sonstiges: `DHL_API_KEY`, `GARMIN_EMAIL`, `GARMIN_PASSWORD`, `JARVIS_SPOTIFY_CLIENT_ID` | `.env`; Spotify danach einmal mit `scripts\spotify_login.py` anmelden |
+
+**Schlüssel ändern:** Neuen Wert beim Anbieter erzeugen, in der `.env` auf dem Server ersetzen, `sudo systemctl restart jarvis`, danach den alten beim Anbieter löschen. `JARVIS_PC_TOKEN` ist ein selbst gewählter Zufallswert (`openssl rand -hex 32`): auf Server und PC gleichzeitig tauschen, dann beide neu starten. Gekoppelte iPads und iPhones entfernt man im HUD unter „Geräte“.
 
 Für die Veröffentlichung wurden persönliche Werte so ersetzt:
 
@@ -249,7 +262,7 @@ dient als Anschauung und wird nicht automatisch ausgeliefert.
 
 ## Unterwegs: iPhone, iPad, Handy
 
-Der PC bleibt das Gehirn. iPhone und iPad greifen über **Tailscale** per HTTPS zu, von überall und ohne offenen Port im Router: `JARVIS_REMOTE=1`, einmal `tailscale serve --bg 8721`, dann die Adresse auf dem Gerät zum Home-Bildschirm legen und mit einem sechsstelligen Code koppeln. Das iPad zeigt ein eigenes Raum-Display mit Kacheln (Wetter, Haus, Energie, Tokens), das iPhone das HUD im Hochformat; Tippen auf das Mikrofon schaltet Live, Gedrückthalten ist Push-to-Talk. Vorschläge beim Verlassen der Wohnung und vor dem Losfahren kommen mit **Ja/Nein-Knöpfen** aufs Handy (Home-Assistant-App), die Antwort zählt wie die Karte. Einrichtung Schritt für Schritt: [Bedienung → Unterwegs](docs/bedienung.md#unterwegs-iphone-und-ipad).
+Der Server ist das Gehirn und immer an. iPhone und iPad greifen über **Tailscale** per HTTPS zu, von überall und ohne offenen Port im Router: `JARVIS_REMOTE=1`, einmal `tailscale serve --bg 8721`, dann die Adresse auf dem Gerät zum Home-Bildschirm legen und mit einem sechsstelligen Code koppeln. Das iPad zeigt ein eigenes Raum-Display mit Kacheln (Wetter, Haus, Energie, Tokens), das iPhone das HUD im Hochformat; Tippen auf das Mikrofon schaltet Live, Gedrückthalten ist Push-to-Talk. Vorschläge beim Verlassen der Wohnung und vor dem Losfahren kommen mit **Ja/Nein-Knöpfen** aufs Handy (Home-Assistant-App), die Antwort zählt wie die Karte. Einrichtung Schritt für Schritt: [Bedienung → Unterwegs](docs/bedienung.md#unterwegs-iphone-und-ipad).
 
 ## Projektstruktur
 
@@ -264,6 +277,8 @@ Der PC bleibt das Gehirn. iPhone und iPad greifen über **Tailscale** per HTTPS 
 │  ├─ voice/           voice_engine · voice_ws · voice_vad · tts_chain · local_tts_server · wakeword · sonos · alexa_voice
 │  ├─ llm/             fallback_llm · resources
 │  └─ watch/           watchers · briefing · weekly_review · energy_coach · departure · weather_alerts · wellbeing …
+├─ agent/              pc_agent: verbindet den Windows-PC über SSH mit dem Server
+├─ deploy/             systemd-Dienst und nächtliche Sicherung, Installationsskripte
 ├─ ui/                 HUD: index.html · app.js · voice-client.js · graph.js · styles.css · pair.html
 ├─ config/             *.example.json (eigene Dateien bleiben lokal) · voice.yaml
 ├─ docs/               Handbuch in Kapiteln · screenshots/

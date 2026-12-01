@@ -401,7 +401,9 @@ def _consume(p, started, session_id):
                         len(x.get("text", "")) for x in (c or []) if isinstance(x, dict))
                     yield dict(t="tool", phase="result",
                                ok=not block.get("is_error"),
-                               name=block.get("name", ""))
+                               name=block.get("name", ""),
+                               text=(c if isinstance(c, str) else " ".join(      # server.py: a music start is not said
+                                   str(x.get("text", "")) for x in (c or []) if isinstance(x, dict)))[:300])
             continue
 
         if kind == "result":
@@ -552,9 +554,16 @@ def run(message, session_id=None, system=None, prefix=""):
 LEAN = os.environ.get("JARVIS_LEAN", "1").strip() not in ("0", "false", "no", "off")
 LEAN_EFFORT = os.environ.get("JARVIS_EFFORT", "low").strip()
 MAX_OUTPUT = os.environ.get("JARVIS_MAX_OUTPUT_TOKENS", "1500").strip()
-POOL_SIZE = int(os.environ.get("JARVIS_POOL_SIZE", "3"))
+# 4 = the three setups asked most often (server._likely_setups) plus the one used last
+# 8 (26.11.2026): the three most common setups were waiting for only ~6 of 10 questions; seven cover ~8 of 10
+# in a replay of the last 300 (each process about 180 MB, the server has the RAM).
+POOL_SIZE = int(os.environ.get("JARVIS_POOL_SIZE", "8"))
+LAST = {"warm": None}   # did the last request find a waiting process (about 1.1 s sooner, measured 22.11.2026)
 # built-in Claude Code tools a group brings along (everything else stays off)
 GROUP_BUILTINS = {"web": ["WebSearch"], "research": ["WebSearch"], "pc": [hostos.shell_tool()], "ha_full": ["ToolSearch"]}
+import pc_link  # noqa: E402
+if pc_link.REMOTE:      # on the server the "pc" group is the PC agent's pc_command, not the server's shell
+    GROUP_BUILTINS["pc"] = []
 # tools that run without a confirmation card; the rest goes through mcp__jarvis__approve
 import policy  # noqa: E402  — READ and LIMITED_WRITE run without a card; policy.py has the table
 NO_CONFIRM = policy.no_confirm()
@@ -667,6 +676,7 @@ def run_lean(message, model, groups, system, prefix=""):
         with _POOL_LOCK:
             entry = _POOL.pop(key, None)
         p = entry[0] if entry and entry[0].alive() else None
+        LAST["warm"] = p is not None
         if p is None:
             p = _LeanProc(lean_command(model, groups, system))
         with _ACTIVE_LOCK:

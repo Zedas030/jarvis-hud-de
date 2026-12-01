@@ -91,7 +91,7 @@ def end(now=None):
 def _foreground():
     try:
         import desktop
-        return desktop._foreground_title()[1] or ""
+        return desktop.foreground_title() or ""
     except Exception:  # noqa: BLE001 — not on Windows, or no desktop
         return ""
 

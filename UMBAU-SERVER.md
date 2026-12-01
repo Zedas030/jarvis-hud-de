@@ -1,5 +1,26 @@
 # Umbauplan: Jarvis auf einen eigenen Ubuntu-Server (ohne GPU)
 
+> **Umgesetzt am 25.11.2026.** Jarvis läuft als `jarvis.service` auf dem Server, der PC ist über den
+> PC-Agenten angebunden. Wie es gebaut ist und wie man es betreibt, steht in `docs/installation.md`
+> („Jarvis auf einem Linux-Server“), `ARCHITECTURE.md` („Server and PC“) und `SECURITY.md` („The PC agent“).
+> Abweichungen vom Plan unten:
+>
+> - **Hardware:** i7-9700, 16 GB, Ubuntu 26.04 Desktop (GNOME und RDP bleiben), Benutzer `nutzer`.
+> - **Zugriff vom PC:** kein `JARVIS_TRUSTED_IPS`. Der PC-Agent hält einen SSH-Tunnel; das HUD am PC bleibt
+>   `http://localhost:8720` und gilt damit weiter als lokal. Kein Code für vertrauenswürdige IPs nötig.
+> - **PC-Agent:** kein eigener HTTP-Dienst auf Port 8740 am PC. Der Agent verbindet sich nach außen
+>   (durch den Tunnel) zum Server und führt dort markierte Funktionen des bestehenden Codes aus.
+> - **Grafikkarte:** Ist der PC an, rechnet Whisper `large-v3-turbo` auf seiner GPU (gemessen 0,3 s für einen
+>   7,5-s-Satz), die GPU-Stimme und Ollama kommen ebenfalls von dort. PC aus: Whisper `small` auf der
+>   Server-CPU (1,1–1,8 s), Piper als lokale Stimme. `medium` (3–3,6 s) und `large-v3-turbo` (4 s) waren auf
+>   der CPU zu langsam.
+> - **Tailscale:** Der Server heißt im Tailnet `nutzer` (vorher der PC, jetzt `nutzer-pc`). Die Adresse für
+>   iPad, iPhone und Home Assistant ist dadurch gleich geblieben, niemand musste neu gekoppelt werden.
+> - **Parallelbetrieb (Phase 2)** entfiel: direkt umgeschaltet, der PC-Stand bleibt als Rückweg liegen.
+> - **Vault:** Syncthing gleicht `vault/` zwischen Server und PC ab (seit 25.11.2026, siehe `docs/installation.md`).
+> - **Offen:** feste IP des Servers in der FRITZ!Box, Messsteckdose für den Server, Schlüsselablauf des
+>   Servers in Tailscale abschalten.
+
 Stand 29.10.2026. Ergänzt `PORTING.md` (Inventar der Windows-Stellen) um die konkrete Entscheidung,
 die Hardware, die Phasen und die Abnahme. Deutsch, weil es der Arbeitsplan des Nutzers ist.
 

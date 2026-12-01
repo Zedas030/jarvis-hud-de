@@ -93,6 +93,11 @@ FLOWS = [
      "Die Tonaufnahme Ihres Satzes — nur wenn die Erkennung ausdrücklich auf einen Cloud-Dienst gestellt ist. "
      "Standard ist Whisper auf dem eigenen PC.",
      _stt, "JARVIS_STT=local (oder auto mit installiertem faster-whisper)."),
+    ("groq_stt", VOICE, "Groq (Spracherkennung ohne Grafikkarte)", ("api.groq.com",),
+     "Die Tonaufnahme Ihres fertigen Satzes — nur wenn Jarvis auf einem Server ohne Grafikkarte läuft und der PC "
+     "aus ist. Ist der PC an, hört Whisper auf dessen Grafikkarte und nichts verlässt das Haus.",
+     lambda env: (env.get("WHISPER_CLOUD_FALLBACK") or "").strip().lower() == "groq" and bool((env.get("GROQ_API_KEY") or "").strip()),
+     "WHISPER_CLOUD_FALLBACK leeren; dann hört das kleine Modell auf dem Server."),
     ("echo", VOICE, "Amazon Alexa (Echo als Lautsprecher)", (),
      "Der Text der Antwort, wenn ein Echo sie vorliest: über Home Assistant an Amazon.",
      _echo, "Den Echo in config/home.json als Lautsprecher austragen."),

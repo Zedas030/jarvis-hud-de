@@ -60,3 +60,63 @@ class Sleeping(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+MORNING = dt.datetime(2026, 11, 27, 8, 50)
+
+
+class WokeUp(unittest.TestCase):
+    """27.11.2026 08:50: up without an alarm, "Gute Nacht" still on, the soundbar answered at 8 ("extrem leise")."""
+
+    def setUp(self):
+        events._SLEEP.update(at=0.0, state=None)
+        self.calls = []
+
+        def urlopen(req, timeout=None):
+            self.calls.append((req.full_url, req.data))
+            return mock.MagicMock()
+        self.p = [mock.patch.object(events, "SLEEP_ENTITY", "input_boolean.jarvis_gute_nacht"),
+                  mock.patch.dict(os.environ, {"HA_URL": "http://ha.example.local:8123", "HA_TOKEN": "t"}),
+                  mock.patch("urllib.request.urlopen", side_effect=urlopen)]
+        for p in self.p:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.p):
+            p.stop()
+        events._SLEEP.update(at=0.0, state=None)
+
+    def test_living_room_in_the_morning_turns_it_off(self):
+        with mock.patch.object(events, "_sleep_state", return_value="on"):
+            self.assertTrue(events.woke_up("Wohnzimmer", MORNING))
+        self.assertEqual(self.calls[0][0], "http://ha.example.local:8123/api/services/input_boolean/turn_off")
+        self.assertIn(b"input_boolean.jarvis_gute_nacht", self.calls[0][1])
+        self.assertEqual(events._SLEEP["state"], "off")
+
+    def test_bedroom_bath_night_or_already_off_change_nothing(self):
+        with mock.patch.object(events, "_sleep_state", return_value="on"):
+            self.assertFalse(events.woke_up("Schlafzimmer", MORNING))
+            self.assertFalse(events.woke_up("Bad", MORNING))
+            self.assertFalse(events.woke_up("Wohnzimmer", dt.datetime(2026, 11, 27, 3, 0)))
+            self.assertFalse(events.woke_up("", MORNING))
+        with mock.patch.object(events, "_sleep_state", return_value="off"):
+            self.assertFalse(events.woke_up("Wohnzimmer", MORNING))
+        self.assertEqual(self.calls, [])
+
+
+class MorningAtTheSatellite(unittest.TestCase):
+    """Only his own voice wakes the house: a TV or a guest at the living-room satellite does not."""
+
+    def test_only_a_voice_match_counts(self):
+        import remote_ask
+        with mock.patch.object(events, "woke_up", return_value=True) as woke:
+            for verdict, called in (("match", True), ("unsure", False), ("other", False), ("", False)):
+                woke.reset_mock()
+                remote_ask._VOICE.update(at=__import__("time").time(), verdict=verdict)
+                remote_ask._morning("Wohnzimmer")
+                self.assertEqual(woke.called, called, verdict)
+            remote_ask._VOICE.update(at=0.0, verdict="match")          # an old verdict is no proof
+            woke.reset_mock()
+            remote_ask._morning("Wohnzimmer")
+            self.assertFalse(woke.called)
+        remote_ask._VOICE.update(at=0.0, verdict="")

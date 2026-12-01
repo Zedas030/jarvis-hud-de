@@ -79,7 +79,12 @@ def each(fn, readonly=True, timeout=30):
     results, errors = [], []
     for acc in accounts():
         try:
-            box = connect(acc, readonly=readonly, timeout=timeout)
+            try:
+                box = connect(acc, readonly=readonly, timeout=timeout)
+            except ConnectionResetError:
+                # web.de resets a login now and then (WinError 10054); a second try usually gets in
+                time.sleep(1)
+                box = connect(acc, readonly=readonly, timeout=timeout)
         except Exception as e:  # noqa: BLE001 — wrong password in one account, the others still count
             errors.append(f"{acc['name']}: {str(e)[:80]}")
             continue

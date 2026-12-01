@@ -270,3 +270,97 @@ class Artist(unittest.TestCase):
             self.assertIn("nicht gefunden", jarvis_mcp._music({"action": "artist", "query": "xyzzy", "room": "Wohnzimmer"}))
             self.assertEqual(jarvis_mcp._music({"action": "artist", "query": " "}), "Welchen Künstler soll ich spielen?")
         play.assert_not_called()
+
+
+def queue_state(state="playing", vol=0.35, content="x-sonos-spotify:spotify%3atrack%3a04OwRDKQUru?sid=9", source=None):
+    a = {"media_content_id": content, "volume_level": vol}
+    if source:
+        a["source"] = source
+    return {"state": state, "attributes": a}
+
+
+class SonosQueueControl(unittest.TestCase):
+    """25.11.2026: the music moved into the bedroom as a Sonos queue, "Musik aus" in bed asked Spotify only —
+    Spotify saw nothing playing, Jarvis said "Pausiert" and the Sonos played on, three times in a row."""
+    def setUp(self):
+        self.calls = []
+        self.state = queue_state()
+
+        def ha(path, body=None):
+            self.calls.append((path, body))
+            return self.state if path.startswith("/api/states/") else []
+        self.patches = [prof(), mock.patch.object(spotify, "configured", return_value=True),
+                        mock.patch.object(jarvis_mcp, "_ha", side_effect=ha),
+                        mock.patch("whereabouts.room", return_value="Schlafzimmer"),
+                        mock.patch.object(spotify, "playing", return_value=(False, None)),
+                        mock.patch.object(spotify, "control", return_value=True),
+                        mock.patch.object(jarvis_mcp, "_media_key", return_value=True)]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+
+    def services(self):
+        return [(p, b) for p, b in self.calls if p.startswith("/api/services/")]
+
+    def test_music_off_pauses_the_sonos(self):
+        self.assertEqual(jarvis_mcp._music({"action": "pause"}), "Erledigt: pause.")
+        self.assertEqual(self.services(), [("/api/services/media_player/media_pause", {"entity_id": SONOS})])
+        spotify.control.assert_not_called()
+
+    def test_toggle_pauses_too(self):
+        jarvis_mcp._music({"action": "play_pause"})
+        self.assertEqual(self.services()[0][0], "/api/services/media_player/media_pause")
+
+    def test_next_track_on_the_sonos(self):
+        self.assertEqual(jarvis_mcp._music({"action": "next"}), "Erledigt: next.")
+        self.assertEqual(self.services(), [("/api/services/media_player/media_next_track", {"entity_id": SONOS})])
+
+    def test_quieter_on_the_sonos_not_the_pc_keys(self):
+        self.assertEqual(jarvis_mcp._music({"action": "volume_down"}), "Erledigt: volume_down.")
+        self.assertEqual(self.services(), [("/api/services/media_player/volume_set",
+                                            {"entity_id": SONOS, "volume_level": 0.25})])
+        jarvis_mcp._media_key.assert_not_called()
+
+    def test_quieter_while_ducked_changes_the_volume_it_goes_back_to(self):
+        import listen_duck
+        self.state = queue_state(vol=0.08)
+        with mock.patch.dict(listen_duck._STATE["players"], {SONOS: 0.35}, clear=True):
+            jarvis_mcp._music({"action": "volume_up"})
+            self.assertEqual(listen_duck._STATE["players"][SONOS], 0.45)
+        self.assertEqual(self.services(), [])
+
+    def test_music_on_again_resumes_the_paused_sonos(self):
+        self.state = queue_state("paused")
+        self.assertEqual(jarvis_mcp._music({"action": "play"}), "Erledigt: play.")
+        self.assertEqual(self.services(), [("/api/services/media_player/media_play", {"entity_id": SONOS})])
+        spotify.control.assert_not_called()
+
+    def test_paused_sonos_elsewhere_leaves_play_to_spotify(self):
+        self.state = queue_state("paused")
+        with mock.patch("whereabouts.room", return_value="Wohnzimmer"):
+            self.assertEqual(jarvis_mcp._music({"action": "play"}), "Erledigt: play.")
+        self.assertEqual(self.services(), [])
+        spotify.control.assert_called_once_with("play")
+
+    def test_connect_session_on_the_sonos_goes_through_spotify(self):
+        self.state = queue_state(content="x-sonos-vli:RINCON_X:2,spotify:abc", source="Spotify Connect")
+        jarvis_mcp._music({"action": "pause"})
+        self.assertEqual(self.services(), [])
+        spotify.control.assert_called_once_with("pause")
+
+    def test_nothing_on_the_sonos_spotify_as_before(self):
+        self.state = queue_state("idle")
+        jarvis_mcp._music({"action": "pause"})
+        self.assertEqual(self.services(), [])
+        spotify.control.assert_called_once_with("pause")
+
+    def test_speaker_refuses_is_said(self):
+        def ha(path, body=None):
+            if path.startswith("/api/services/"):
+                raise OSError("HTTP 500")
+            return self.state
+        with mock.patch.object(jarvis_mcp, "_ha", side_effect=ha):
+            self.assertIn("nicht angenommen", jarvis_mcp._music({"action": "pause"}))

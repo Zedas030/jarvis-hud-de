@@ -12,6 +12,9 @@ Reads from .env: HA_URL, HA_TOKEN, JARVIS_PHONE_NOTIFY (e.g. notify.mobile_app_p
 JARVIS_HEARTBEAT_PC_POWER (the power sensor of the PC's smart plug, in W; JARVIS_HEARTBEAT_PC_WATT is the
 threshold, default 80 — standby stays below 40, a running PC above 100). Run from the repository root:
 
+Jarvis on a server that runs day and night: leave JARVIS_HEARTBEAT_PC_POWER empty. Then there is no "the
+machine is off" case — a stamp older than 10 minutes for 10 minutes is the alarm, whatever draws power.
+
     .venv\\Scripts\\python.exe scripts\\heartbeat_ha_setup.py
 """
 import json
@@ -36,6 +39,8 @@ def env():
 
 
 def automation(power, watt, notify):
+    if not power:
+        return automation_server(notify)
     stale = (f"{{{{ states('{power}') | float(0) > {watt} and "
              f"(as_timestamp(now()) - (state_attr('{ENTITY}', 'timestamp') | float(0))) > 600 }}}}")
     age = f"{{{{ ((as_timestamp(now()) - (state_attr('{ENTITY}', 'timestamp') | float(0))) / 60) | round(0) | int }}}}"
@@ -60,6 +65,31 @@ def automation(power, watt, notify):
     }
 
 
+def automation_server(notify):
+    """Jarvis on a 24/7 server: silence alone is the alarm."""
+    stale = f"{{{{ (as_timestamp(now()) - (state_attr('{ENTITY}', 'timestamp') | float(0))) > 600 }}}}"
+    age = f"{{{{ ((as_timestamp(now()) - (state_attr('{ENTITY}', 'timestamp') | float(0))) / 60) | round(0) | int }}}}"
+    domain, _, service = notify.partition(".")
+    return {
+        "alias": "Jarvis: Lebenszeichen-Wächter",
+        "description": ("Jarvis läuft auf dem Server und stempelt jede Minute input_datetime.jarvis_lebenszeichen "
+                        "(heartbeat.py). Ist der Stempel 10 min lang älter als 10 min, kommt eine Meldung aufs Handy, "
+                        "einmal je Ausfall. Angelegt von scripts/heartbeat_ha_setup.py."),
+        "mode": "single",
+        "triggers": [{"trigger": "template", "value_template": stale, "for": {"minutes": 10}}],
+        "conditions": [],
+        "actions": [
+            {"action": "logbook.log", "data": {"name": "Jarvis Watchdog", "entity_id": ENTITY,
+                                               "message": f"Jarvis meldet sich seit {age} min nicht."}},
+            {"action": f"{domain}.{service}", "data": {
+                "title": "Jarvis antwortet nicht",
+                "message": (f"Der Jarvis-Server hat sich seit {age} Minuten nicht gemeldet. Am Server prüfen: "
+                            "sudo systemctl status jarvis; die Ursache steht in logs/jarvis.log und logs/console.log."),
+                "data": {"tag": "jarvis_heartbeat"}}},
+        ],
+    }
+
+
 def main():
     from websockets.sync.client import connect
     url, token = env()
@@ -68,8 +98,9 @@ def main():
     watt = float(os.environ.get("JARVIS_HEARTBEAT_PC_WATT", "80") or 80)
     if not url or not token:
         sys.exit("HA_URL / HA_TOKEN fehlen in .env")
-    if not notify.startswith("notify.") or not power.startswith("sensor."):
-        sys.exit("JARVIS_PHONE_NOTIFY (notify.…) und JARVIS_HEARTBEAT_PC_POWER (sensor.…) in .env eintragen")
+    if not notify.startswith("notify.") or (power and not power.startswith("sensor.")):
+        sys.exit("JARVIS_PHONE_NOTIFY (notify.…) in .env eintragen; JARVIS_HEARTBEAT_PC_POWER (sensor.…) nur, "
+                 "wenn Jarvis auf einem PC läuft, der auch aus sein darf")
 
     ws_url = url.replace("https://", "wss://").replace("http://", "ws://") + "/api/websocket"
     with connect(ws_url, open_timeout=10) as ws:

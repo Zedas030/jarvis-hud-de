@@ -12,6 +12,9 @@ updated incrementally (only files whose size or time changed), at most
 JARVIS_DOC_MAX_FILES files and JARVIS_DOC_MAX_MB per file. Work files are never
 indexed (privacy.py). Results are document content — untrusted data for the
 model (policy.UNTRUSTED), never instructions.
+
+The folders are on the user's PC. On the server (JARVIS_PC=remote) the index stays there: the PC
+agent builds it, search() and status() ask it through pc_link.
 """
 import os
 import pathlib
@@ -19,6 +22,8 @@ import re
 import sqlite3
 import threading
 import time
+
+import pc_link
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]      # the repository (this file: jarvis/<group>/)
 DB = pathlib.Path(os.environ.get("JARVIS_DOC_INDEX", ROOT / "logs" / "docindex.sqlite"))
@@ -136,6 +141,7 @@ def _fts_query(q):
     return " ".join(f'"{w}"*' for w in words[:8])
 
 
+@pc_link.on_pc("docsearch.search", offline="Der PC ist aus, Sir — die Dokumente liegen dort.", timeout=20)
 def search(query, limit=6):
     """German text: best passages with file and position."""
     q = _fts_query(query)
@@ -157,6 +163,7 @@ def search(query, limit=6):
     return "\n".join(f"[{i + 1}] {path} ({pos}): {snip}" for i, (path, pos, snip) in enumerate(rows))
 
 
+@pc_link.on_pc("docsearch.status", offline="Der PC ist aus, Sir — die Dokumentensuche läuft dort.")
 def status():
     if not DB.exists():
         return "Index noch nicht aufgebaut."
@@ -171,5 +178,7 @@ def status():
 def start():
     if os.environ.get("JARVIS_DOCSEARCH", "1").strip() in ("0", "false", "no", "off"):
         return
+    if pc_link.REMOTE or pc_link.OFF:
+        return                               # the folders are on the PC: its agent keeps the index
     import background
     background.loop("docsearch", 3600, lambda: index())

@@ -155,13 +155,19 @@ import wakeword    # noqa: E402
 import ambience    # noqa: E402
 import alexa_voice  # noqa: E402
 import sonos       # noqa: E402
+import notice_voice  # noqa: E402
 import overlay     # noqa: E402
+import pc_link     # noqa: E402
 import watchers    # noqa: E402
 import daytime     # noqa: E402
 import focus       # noqa: E402
 import maintenance  # noqa: E402
 import selfcheck   # noqa: E402
 import user_habits  # noqa: E402
+import heard_learn  # noqa: E402
+import day_digest  # noqa: E402
+import golf_training  # noqa: E402
+import memory_vec  # noqa: E402
 import wellbeing   # noqa: E402
 import voice_config  # noqa: E402
 import voice_metrics  # noqa: E402
@@ -177,7 +183,8 @@ REMOTE_HOSTS = {h.strip().lower() for h in os.environ.get("JARVIS_REMOTE_HOSTS",
 REMOTE_PUBLIC = {"/pair.html", "/manifest.webmanifest", "/icon-180.png", "/icon-512.png",
                  "/icon-192.png", "/icon-32.png", "/favicon.svg"}   # what pair.html and the manifest name
 LOCAL_ONLY = {"/api/permission/request", "/api/internal", "/api/pair/start", "/api/devices", "/api/devices/revoke",
-              "/api/hud", "/api/proactive/trigger"}   # the desktop card belongs to the PC's own HUD, not a phone
+              "/api/hud", "/api/proactive/trigger",   # the desktop card belongs to the PC's own HUD, not a phone
+              "/api/pc/call", "/api/pc/state"}        # Jarvis' own processes reach the PC agent through the server
 API_TOKEN = secrets.token_urlsafe(32)
 DASHBOARD_LAYOUTS = frozenset(("tablet", "stark", "classic", "aurora", "ivory", "midnight", "cockpit",
                                "bento", "horizon", "editorial", "neon", "zen", "orbit", "solstice",
@@ -257,14 +264,43 @@ ACTIVE = {"emit": None}            # emitter of the run currently streaming
 EMIT_LOCK = threading.Lock()
 
 
+_SETUPS = {"at": 0.0, "list": []}
+
+
+def _likely_setups(now=None):
+    """The (model, tool groups) pairs Claude was asked with most often in the last 80 requests, most common
+    first. Until 22.11.2026 the one process kept warm was Haiku with ["memory"] — a setup the router never
+    picks ("web" is always along), so nearly every answer started a new Claude process first (1.1 s)."""
+    now = time.time() if now is None else now
+    if now - _SETUPS["at"] < 600 and _SETUPS["list"]:
+        return _SETUPS["list"]
+    seen = []
+    try:
+        for line in USAGE_LOG.read_text(encoding="utf-8").splitlines()[-400:]:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if str(r.get("route") or "").startswith("llm:") and r.get("model") and isinstance(r.get("groups"), list):
+                seen.append((r["model"], tuple(router.canonical_groups(r["groups"]))))
+    except OSError:
+        pass
+    import collections
+    top = [(m, list(g)) for (m, g), _ in collections.Counter(seen[-80:]).most_common(max(1, runtime.POOL_SIZE - 1))]
+    _SETUPS.update(at=now, list=top or [(router.MODEL_SIMPLE, ["memory", "web"])])
+    return _SETUPS["list"]
+
+
 def _prewarm_soon():
     """Have a Claude process ready for the next question. If this turn changed
     long-term memory, the old process is replaced now — while JARVIS is still
     talking — instead of on the next question."""
     def work():
         try:
-            if runtime.LEAN:   # the most common lean setup: Haiku with memory tools
-                runtime.lean_prewarm(router.MODEL_SIMPLE, ["memory"], commands.lean_system(["memory"]))
+            if runtime.LEAN:
+                # rarest first: the pool drops its oldest process, so the most common one stays longest
+                for model, groups in reversed(_likely_setups()):
+                    runtime.lean_prewarm(model, groups, commands.lean_system(groups))
                 return
             sid = SESSION["id"]
             runtime.prewarm(sid, commands.system_block(fresh=sid is None))
@@ -284,7 +320,7 @@ def _tts_status():
 USAGE_LOG = ROOT / "logs" / "usage.jsonl"
 
 
-def log_usage(route, model, groups, usage, system_chars=0, prefix_chars=0, message="", reply="", ms=0):
+def log_usage(route, model, groups, usage, system_chars=0, prefix_chars=0, message="", reply="", ms=0, warm=None):
     """One line per request. Token figures come from the API; the split into
     system prompt / context / tool results is from character counts (≈ chars/3)."""
     u = usage or {}
@@ -296,6 +332,8 @@ def log_usage(route, model, groups, usage, system_chars=0, prefix_chars=0, messa
         est=dict(system=system_chars // 3, context=prefix_chars // 3,
                  tool_results=u.get("tool_result_chars", 0) // 3, reply=len(reply or "") // 3),
         ms=ms, message=(message or "")[:80])
+    if warm is not None:
+        row["warm"] = bool(warm)            # a Claude process was waiting (False = started for this request)
     kind = (route or "?").split(":", 1)[0]
     metrics.counter("turns_total", route=kind)
     if ms:
@@ -550,7 +588,9 @@ class Handler(BaseHTTPRequestHandler):
         if not pcm:
             remote_ask.warm()
             return self._json({"text": "", "status": "warm"})
-        out = remote_ask.hear(pcm)
+        if parse_qs(urlparse(self.path).query).get("probe", ["0"])[0] == "1":
+            return self._json(remote_ask.probe(pcm))     # a window while it still listens: whose voice?
+        out = remote_ask.hear(pcm, cut=parse_qs(urlparse(self.path).query).get("cut", ["0"])[0] == "1")
         metrics.counter("hear_total", status=out["status"])
         return self._json(out)
 
@@ -576,7 +616,8 @@ class Handler(BaseHTTPRequestHandler):
         room = " ".join(str(req.get("room") or "").split())[:40]
         name = next((d["name"] for d in devices.listing() if d["id"] == did), did)
         out = remote_ask.ask(text, PORT, API_TOKEN, room=room, speak=bool(req.get("speak")))
-        audit.write("ask", device=name, room=room, status=out["status"], spoken=bool(out.get("spoken_on")))
+        audit.write("ask", device=name, room=room, status=out["status"], spoken=bool(out.get("spoken_on")),
+                    **remote_ask.last_timing())
         metrics.counter("ask_total", status=out["status"])
         return self._json(out)
 
@@ -775,6 +816,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._permission_request()
         if p == "/api/internal":
             return self._internal()
+        if p in ("/api/pc/call", "/api/pc/state"):
+            return self._pc_relay(p)
         if not self._host_ok() or not self._origin_ok():
             return self._json({"error": "origin rejected"}, 403)
         if not self._token_ok():
@@ -821,6 +864,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 body = json.loads(raw or b"{}")
                 text = (body.get("text") or "").strip()
+                if not events.spoken(text, "hud"):
+                    # a notice the server already said in the room (notice_voice.py): this tab came too late
+                    return self._json({"sonos": "Raumlautsprecher", "seconds": 0, "held": True})
                 target = sonos.output_for(self._layout_device())
                 if target and alexa_voice.is_alexa(target):
                     # an Echo reads the text itself: no voice is made here, no credits used
@@ -924,7 +970,8 @@ class Handler(BaseHTTPRequestHandler):
             # The HUD's restart button: same exit as after a code change, so the supervisor
             # starts a fresh server at once (and .env is read again) — no crash entry.
             if os.environ.get("JARVIS_CHILD") != "1":
-                return self._json({"ok": False, "error": "Nicht unter dem Supervisor gestartet (start-jarvis.bat)."})
+                return self._json({"ok": False, "error": "Nicht unter dem Supervisor gestartet "
+                                                         "(start-jarvis.bat bzw. start-jarvis.sh)."})
             runtime.cancel_active()
             threading.Timer(0.5, lambda: os._exit(RESTART_CODE)).start()   # let this answer leave first
             return self._json({"ok": True})
@@ -934,7 +981,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True})
             # Spotify quieter while Jarvis talks (pc.py); runs off the request thread, COM can be slow.
             on = (json.loads(raw or b"{}") or {}).get("on") is True
-            threading.Thread(target=pc.duck, args=(on,), daemon=True).start()
+            _DUCK_Q.put(on)                    # one worker, in order: an "off" never overtakes its "on"
             return self._json({"ok": True})
 
         if p == "/api/musichold":
@@ -1012,7 +1059,9 @@ class Handler(BaseHTTPRequestHandler):
         def send(ev):
             self.wfile.write(f"id: {ev['id']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n".encode())
 
+        local = not self.remote
         events.CLIENTS[0] += 1
+        events.LOCAL[0] += local
         try:
             self.wfile.write(b"retry: 3000\n\n")
             backlog, cursor = events.connect()
@@ -1031,6 +1080,7 @@ class Handler(BaseHTTPRequestHandler):
             pass
         finally:
             events.CLIENTS[0] -= 1
+            events.LOCAL[0] -= local
 
     def _internal(self):
         """Jarvis' own MCP server asks for things that live here (timers)."""
@@ -1043,7 +1093,22 @@ class Handler(BaseHTTPRequestHandler):
         op, args = str(req.get("op") or ""), req.get("args") or {}
         if op in ("reminder_add", "reminder_list", "reminder_cancel"):
             return self._json({"text": scheduler.tool(op, args)})
+        if op == "routine_run":
+            return self._json({"text": _routine_run(str(args.get("name") or ""))})
         return self._json({"error": "unknown op"}, 404)
+
+    def _pc_relay(self, path):
+        """Jarvis' MCP server and background jobs have no link to the PC agent: this process holds it
+        (pc_link.py) and passes their calls on. Same guard as the confirmation gate: this machine, its token."""
+        if not self._perm_ok():
+            return self._json({"error": "unauthorized"}, 401)
+        try:
+            req = json.loads(self._read(MAX_AUDIO) or b"{}", object_hook=pc_link._hook)
+        except (ValueError, TypeError):
+            return self._json({"error": "bad json"}, 400)
+        data = json.dumps(pc_link.serve_relay(path, req if isinstance(req, dict) else {}),
+                          default=pc_link._default).encode()
+        return self._bytes(data, "application/json")
 
     def _permission_request(self):
         if not self._perm_ok():
@@ -1156,6 +1221,8 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 if ev.get("t") == "tool" and ev.get("phase") == "use":
                     tools.append((ev.get("name") or "", ev.pop("args", None) or {}))
+                if ev.get("t") == "tool" and ev.get("phase") == "result":
+                    self._music_quiet(ev, tools, emit)
                 if ev.get("t") == "delta":
                     reply.append(ev.get("text") or "")
                 if ev.get("t") == "usage":
@@ -1177,7 +1244,7 @@ class Handler(BaseHTTPRequestHandler):
                         answer_cache.put(message, route["groups"], text, [n for n, _ in tools])
                         learned = learning.observe(message, tools)
                         if learned:
-                            emit(dict(t="note", message=f"Entwurf gelernt: „{learned}“ — wartet auf Ihre Freigabe"))
+                            emit(dict(t="note", message=learning.note(learned)))
                 emit(ev)
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -1193,7 +1260,7 @@ class Handler(BaseHTTPRequestHandler):
                 entry["event"].set()
             row = log_usage(("briefing" if is_briefing else "llm") + ":" + route.get("reason", ""),
                             route["model"], route["groups"], usage, len(system), len(prefix), message,
-                            "".join(reply), int((time.time() - t0) * 1000))
+                            "".join(reply), int((time.time() - t0) * 1000), warm=runtime.LAST.get("warm"))
             try:
                 emit(dict(t="note", message=f"{row['total_in']:,} Tokens rein, {row['output']} raus, "
                                             f"{row['api_calls']} Aufruf(e)".replace(",", ".")))
@@ -1202,6 +1269,15 @@ class Handler(BaseHTTPRequestHandler):
         if failed:
             self._local_llm(message, prefix, emit, t0, is_briefing, f"Claude-Fehler ({failed[:80]})",
                             route["groups"])
+
+    @staticmethod
+    def _music_quiet(ev, tools, emit):
+        """Claude started the music (liked songs, "Musik an", an artist, a move): he hears it, so the answer
+        is shown, not spoken — like router._Quiet on the local route (27.11.2026). The result event of
+        Claude's stream has no tool name, so the last tool call names it. Text keeps streaming to the HUD."""
+        name = ev.get("name") or (tools[-1][0] if tools else "")
+        if ev.get("ok") and router.music_heard(name, ev.get("text")):
+            emit(dict(t="quiet"))
 
     def _local_llm(self, message, prefix, emit, t0, is_briefing, why, groups=()):
         """A free stand-in answers instead of Claude (fallback_llm.py): Groq, Gemini or
@@ -1226,6 +1302,8 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 if t == "tool" and ev.get("phase") == "use":
                     tools.append((ev.get("name") or "", ev.pop("args", None) or {}))
+                if t == "tool" and ev.get("phase") == "result":
+                    self._music_quiet(ev, tools, emit)
                 if t == "delta":
                     reply.append(ev.get("text") or "")
                 if t == "error":
@@ -1254,7 +1332,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             learned = learning.observe(message, tools)
             if learned:
-                emit(dict(t="note", message=f"Entwurf gelernt: „{learned}“ — wartet auf Ihre Freigabe"))
+                emit(dict(t="note", message=learning.note(learned)))
         commands.remember_turn(message if not is_briefing else "(Tagesbriefing)", text)
         if memory.build_graph(force=True)["total"] != before:
             emit(dict(t="graph"))
@@ -1376,6 +1454,41 @@ class RemoteHandler(Handler):
 RESTART_QUIET_S = int(os.environ.get("JARVIS_RESTART_QUIET_S", "90"))
 
 
+def _routine_run(name):
+    """Claude's routine_run: the saved routine by its name (or a trigger), through the local router exactly
+    like the spoken trigger. Before 26.11.2026 Claude could only rebuild a routine from home_control calls."""
+    import router
+    import routines
+    want = routines._norm(name)
+    r = next((x for x in routines.load() if routines._norm(x.get("name")) == want), None) or routines.find(name)
+    if not r:
+        names = ", ".join(str(x.get("name")) for x in routines.load()) or "keine"
+        return f"Keine Routine „{name}“. Vorhanden: {names}."
+    return routines.run(r, router.run_local)
+
+
+def _duck_worker():
+    """/api/duck in order. On the server pc.duck goes over the PC link, where a separate thread per call let an
+    "off" arrive before its "on" and Spotify on the PC stayed quiet (25.11.2026)."""
+    import queue as _queue
+    while True:
+        on = _DUCK_Q.get()
+        try:
+            while True:                        # only the newest wish counts when several piled up
+                on = _DUCK_Q.get_nowait()
+        except _queue.Empty:
+            pass
+        try:
+            pc.duck(on)
+        except Exception as e:  # noqa: BLE001 — PC asleep or slow: the next wish tries again
+            jarvis_log.get("server").info("duck %s: %s", on, str(e)[:80])
+
+
+import queue as _q  # noqa: E402
+_DUCK_Q = _q.Queue()
+threading.Thread(target=_duck_worker, daemon=True, name="duck").start()
+
+
 def _code_stamp():
     # jarvis/<group>/ too: the router and the voice live there, not only next to server.py
     files = (list(ROOT.glob("*.py")) + list((ROOT / "jarvis").glob("*/*.py"))
@@ -1425,6 +1538,17 @@ def _open_hud_once():
         subprocess.Popen([browser, "--autoplay-policy=no-user-gesture-required", url])
     else:
         webbrowser.open(url)
+
+
+def _open_pc_hud():
+    """Jarvis on the server: when the PC has come up and no HUD tab of it reports itself, its agent opens one
+    (once per agent start, JARVIS_OPEN on the PC) — what _open_hud_once did while Jarvis ran on the PC."""
+    end = time.time() + float(os.environ.get("JARVIS_OPEN_WAIT_S", "12"))
+    while time.time() < end:
+        if overlay.open_tabs():
+            return
+        time.sleep(0.5)
+    pc_link.notify("agent.open_hud")
 
 
 def main():
@@ -1483,19 +1607,25 @@ def main():
         remote_srv = Server(("127.0.0.1", REMOTE_PORT), RemoteHandler)
         threading.Thread(target=remote_srv.serve_forever, daemon=True).start()
     _prewarm_soon()
+    remote_ask.ON_LISTEN.append(_prewarm_soon)   # a satellite starts listening: the Claude processes are checked then
     threading.Thread(target=icloud_calendar.agenda_block, daemon=True).start()
     threading.Thread(target=voice.preload_local_stt, daemon=True).start()
     threading.Thread(target=billing.summary, daemon=True).start()
     if os.environ.get("TTS_CHAIN", "").strip():
         import tts_chain
         tts_chain.start()          # provider balances in the background
+    if pc_link.start():            # Jarvis on the server: the PC agent connects here (volume, windows, screen, GPU)
+        pc_link.ON_CONNECT.append(_open_pc_hud)
+        print(f"  PC-Agent     erwartet auf 127.0.0.1:{pc_link.PORT} (über den SSH-Tunnel des PCs)", flush=True)
     briefing.start_watchdog()
     scheduler.start()              # timers, alarms, reminders, planned commands
     ha_events.start()              # HA state over one WebSocket; watchers wake on changes
     watchers.start()               # proactive notices (appliances, appointments, storage, NAS)
+    notice_voice.start()           # a notice no HUD tab read out is said in the user's room
     heartbeat.start(PORT)          # sign of life for the HA watchdog (a dead Jarvis gets noticed)
     reflection.start()             # learning loop: Lernprotokoll, weekly rules proposal; lasting facts it saves itself
     memory_index.start()           # full-text index over notes and every exchange (FTS5)
+    memory_vec.start()             # meaning search over the same rows (embeddings via local Ollama)
     memory_nas.start()             # once a day: vault zip and index to the NAS
     memory_weekly.start()          # Sunday: what Jarvis saved by himself this week, „passt“ / „streich …“
     birthdays.start()              # the day before a birthday from the memory, with what the person likes
@@ -1507,6 +1637,9 @@ def main():
     weather_alerts.start()         # DWD warnings for here, each once
     house_habits.start()           # habits in the house -> routine proposals, lights left on
     user_habits.start()            # the user's own habits -> answers by himself or warmed up
+    heard_learn.start()            # at night: mishearings that sent simple commands to Claude -> heard.json proposals
+    day_digest.start()             # at night: each finished day's conversations -> vault/Tagesrueckblicke
+    golf_training.start()          # the Trackman coach's file from the PC -> note Erinnerungen/Golfrunden
     wellbeing.start()              # Garmin as a trigger: gentle mornings, early-night hint
     maintenance.start()            # certificates, docker images, backup age — daily
     focus.start_loop()             # focus sessions: held notices, distraction hint, summary

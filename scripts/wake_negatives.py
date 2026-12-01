@@ -4,12 +4,12 @@ False wake-ups -> counter-examples for the next wake word training (jarvis/voice
   .venv\\Scripts\\python.exe scripts\\wake_negatives.py            what would be copied (dry run)
   .venv\\Scripts\\python.exe scripts\\wake_negatives.py --apply    copy into the training samples
 
-  *-trigger.wav of confirmed false wake-ups ("Stopp" with nothing to stop)  -> <samples>/jwfalse_trig_1
+  *-trigger.wav of confirmed false wake-ups ("Jarvis" again, "Fehlalarm")    -> <samples>/jwfalse_trig_1
       the sound that set the satellite off; the training keeps the end of each clip
   *-after.wav (what the room sounded like after a false or silent wake-up)   -> <samples>/jwfalse_room_1
 
-A trigger clip in which Whisper hears "Jarvis" is never copied: then the wake word was right and the "Stopp"
-was a change of mind — as a counter-example it would teach the model to miss the name. Those are listed as
+A trigger clip in which Whisper hears "Jarvis" is never copied: then the wake word was right and what
+followed was a change of mind — as a counter-example it would teach the model to miss the name. Those are listed as
 "zum Anhören". Without Whisper (--unchecked) nothing is checked: listen to the clips first.
 
 The training itself runs in WSL: ~/work/hjww/tools/07k_jw2.sh (features jwfalse, then jw2 from jw1).

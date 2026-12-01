@@ -88,6 +88,26 @@ def loose(text, phrase):
     return words[:len(pw)] == pw or words[-len(pw):] == pw
 
 
+# "Starte die Gute-Nacht-Routine" went to Claude, who rebuilt the routine from home_states and switched the
+# wrong TV (25.11.2026): only "Routine Gute Nacht" (name after the word) was known. Name before the word,
+# also as one compound ("gute nachtroutine"), with at most two words in front that are no question or edit.
+_NAMED_BEFORE = re.compile(r"(.+?)\s*routine(?:\s+(?:aus|an|starten|los|ausführen|aktivieren|bitte|jetzt))*")
+_NOT_A_START = re.compile(r"\b(?:was|wie|welche\w*|warum|wieso|zeig\w*|lösch\w*|änder\w*|bearbeit\w*|erstell\w*|"
+                          r"speicher\w*|sag\w*|erklär\w*|ist|gibt|neue?n?|nicht|kein\w*)\b")
+
+
+def _named_before(n, name):
+    m = _NAMED_BEFORE.fullmatch(n)
+    if not m or not name:
+        return False
+    front = m.group(1).split()
+    want = name.split()
+    if front[-len(want):] != want:
+        return False
+    extra = front[:-len(want)]
+    return len(extra) <= 2 and not _NOT_A_START.search(" ".join(extra))
+
+
 def find(text):
     """The routine this sentence triggers — the exact phrase, or a short sentence that starts or ends with it."""
     n = _norm(text)
@@ -96,6 +116,8 @@ def find(text):
     m = re.fullmatch(r"(?:starte?|führ\w*|mach\w*)?\s*(?:die\s+)?routine\s+(.+?)(?:\s+(?:aus|an|starten|los))?", n)
     for r in load():
         if m and _norm(r.get("name")) == m.group(1):
+            return r
+        if _named_before(n, _norm(r.get("name"))):
             return r
         if any(_norm(t) == n for t in r.get("triggers") or []):
             return r
@@ -126,12 +148,18 @@ def validate(steps):
                 return f"entity_id {eid!r} passt nicht zu {dom}."
             if svc == "turn_off" and PROTECTED.search(eid):
                 return f"{eid} schaltet eine Routine nicht aus."
+            import jarvis_mcp
+            refused = jarvis_mcp.metering_refusal(eid)
+            if refused:
+                return refused
     return ""
 
 
 def _ha_step(s):
     import jarvis_mcp
     dom, _, svc = s["ha"].partition(".")
+    if jarvis_mcp.metering_refusal(str(s.get("entity_id") or "")):
+        raise PermissionError(f"{s.get('entity_id')} ist nur eine Messsteckdose")   # a routine saved before the rule
     body = dict(s.get("data") or {}, entity_id=s.get("entity_id"))
     jarvis_mcp._ha(f"/api/services/{dom}/{svc}", body)
 

@@ -9,6 +9,9 @@ Volume uses Windows Core Audio through pycaw (pip install pycaw); without it,
 only the media keys are left (louder/quieter in 2 % steps). Apps come from a
 small whitelist plus config/apps.json ({"Steuer": "C:\\\\Programme\\\\...exe"});
 anything else goes to the LLM, which asks before running commands.
+
+On the server (JARVIS_PC=remote) the functions marked @on_pc run on the PC through pc_link; while
+the PC is off they raise pc_link.Offline and handle() says so instead of asking the model.
 """
 import json
 import os
@@ -17,6 +20,7 @@ import re
 import threading
 
 import hostos
+import pc_link
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]      # the repository (this file: jarvis/<group>/)
 APPS_FILE = pathlib.Path(os.environ.get("JARVIS_APPS", ROOT / "config" / "apps.json"))
@@ -31,6 +35,7 @@ APPS = {
 }
 _LOCK = threading.Lock()
 _DUCKED = {}
+PC_OFF = "Der PC ist aus, Sir."
 
 
 def _com():
@@ -54,6 +59,7 @@ def _endpoint():
     return vol
 
 
+@pc_link.on_pc("pc.volume")
 def volume():
     """0..100, or None without pycaw."""
     try:
@@ -62,6 +68,7 @@ def volume():
         return None
 
 
+@pc_link.on_pc("pc.set_volume")
 def set_volume(pct):
     pct = max(0, min(100, int(pct)))
     try:
@@ -73,6 +80,7 @@ def set_volume(pct):
         return False
 
 
+@pc_link.on_pc("pc.step")
 def step(delta):
     now = volume()
     if now is not None and set_volume(now + delta):
@@ -82,6 +90,7 @@ def step(delta):
     return None
 
 
+@pc_link.on_pc("pc.mute")
 def mute(on=True):
     try:
         _endpoint().SetMute(1 if on else 0, None)
@@ -94,6 +103,7 @@ def mute(on=True):
         return False
 
 
+@pc_link.on_pc("pc.duck", offline=False)
 def duck(on):
     """Spotify (JARVIS_DUCK_APPS) quieter while Jarvis speaks, then back to where it was."""
     if not DUCK:
@@ -132,10 +142,18 @@ def open_app(name):
     target = apps().get(name.lower().strip())
     if not target:
         return None
-    hostos.open_target(target)
+    launch(target)
     return target
 
 
+@pc_link.on_pc("pc.launch")
+def launch(target):
+    """A program, file, URL or URI (spotify:) with the PC's default program."""
+    hostos.open_target(target)
+    return True
+
+
+@pc_link.on_pc("pc.lock")
 def lock():
     import ctypes
     return bool(ctypes.windll.user32.LockWorkStation())
@@ -154,6 +172,22 @@ _LOCKRX = re.compile(r"\b(sperr\w*|lock)\b.*\b(pc|computer|rechner|bildschirm|wi
 
 
 def handle(n, raw=""):
+    try:
+        return _handle(n, raw)
+    except pc_link.Offline:
+        # On Windows the PC was always on. On the server it often is not: "Ton aus" or "Lautstärke hoch"
+        # without naming the PC may mean the room speaker or the TV, so only a sentence about the PC
+        # itself (or one of its apps) gets "Der PC ist aus" (25.11.2026)
+        m = _OPEN.match(raw or "")
+        if re.search(r"\b(pc|computer|rechner|windows|bildschirm)\b", n) or _LOCKRX.search(n) \
+                or (m and m.group("app").lower().strip() in apps()):
+            return PC_OFF
+        return None
+    except pc_link.Failed:
+        return None                                   # the PC did not answer in time: the model explains
+
+
+def _handle(n, raw=""):
     if _LOCKRX.search(n):
         lock()
         return "Gesperrt, Sir."

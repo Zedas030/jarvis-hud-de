@@ -51,7 +51,9 @@ def _ghost_segment(s):
         return False
 
 
-NOISE = re.compile(r"^\W*[\[(*♪]?\s*(musik|music|applaus|lachen|gelächter|♪)", re.I)
+# Whisper writes "Musik", "*Musik*", "♪ ..." for sound without speech. Only that alone is noise: before 25.11.2026
+# anything *starting* with "Musik" was dropped, so "Jarvis, Musik an" never reached the router ("nichts gesagt").
+NOISE = re.compile(r"^\W*♪|^(\W*\b(musik|music|applaus|lachen|gelächter)\b)+\W*$", re.I)
 MARKERS = re.compile(r"[\[(][^\])]{0,40}[\])]")
 
 
@@ -98,7 +100,7 @@ class Recognizer:
 
     @property
     def on_gpu(self):
-        return "Grafikkarte" in (voice._WHISPER.get("name") or "")
+        return "Grafikkarte" in (voice._WHISPER.get("name") or "") or voice.pc_gpu_stt()
 
     @property
     def partials_enabled(self):
@@ -123,21 +125,10 @@ class Recognizer:
         return self._prompt
 
     def _run(self, pcm, beam):
-        import numpy as np
-        audio = np.frombuffer(pcm[: len(pcm) - len(pcm) % 2], dtype=np.int16).astype(np.float32) / 32768.0
-        if audio.size < 16000 * 0.25:
+        if len(pcm) // 2 < 16000 * 0.25:
             return ""
-        voice._WHISPER["busy"] += 1
-        try:
-            segs, _ = voice._fw_model().transcribe(
-                audio, language=voice.LOCAL_STT_LANG, beam_size=beam, vad_filter=beam > 1,
-                condition_on_previous_text=False, initial_prompt=self.vocabulary(),
-                hotwords=voice.LOCAL_STT_HOTWORDS or None)
-            text = " ".join(s.text.strip() for s in segs if not _ghost_segment(s)).strip()
-        finally:
-            voice._WHISPER["busy"] -= 1
-            voice._WHISPER["last_use"] = time.time()
-        return text
+        # the PC's graphics card while it is on, this machine's model otherwise (voice.whisper_run)
+        return voice.whisper_run(pcm, beam, beam > 1, self.vocabulary(), True)
 
     def clean(self, text):
         text = " ".join(MARKERS.sub(" ", text or "").split()).strip()

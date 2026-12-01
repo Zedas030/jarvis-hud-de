@@ -531,6 +531,10 @@ class Session:
 
     def say(self, text):
         """A notice or alarm text to read aloud, when nothing else is going on."""
+        import events
+        if not events.spoken(text, "hud"):     # the server already said it in the room (notice_voice.py)
+            self._emit("speak_done", interrupted=False, spoken="")
+            return
         with self.lock:
             self.say_queue.append(text)
             self._drain_say()

@@ -14,7 +14,8 @@ sleep, Body Battery the next morning). A pattern is only named with at least
 three days on each side and a clear difference, always with the counts — it is
 a hint, not proof. The model only phrases the result for speaking.
 
-Note: Erinnerungen/Gesundheit/Wochenrückblick <year>-KW<nn>.
+Note: Erinnerungen/Gesundheit/Wochenrückblick <year>-KW<nn>. The long view over months (monthly notes that
+never expire, a copy of the daily numbers in the vault, trends) is health_history.py.
 """
 import datetime as dt
 import json
@@ -36,7 +37,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]      # the repository (this f
 DATA = pathlib.Path(os.environ.get("JARVIS_HEALTH_DATA", ROOT / "logs" / "health_daily.json"))
 REVIEW_HOUR = int(os.environ.get("JARVIS_REVIEW_HOUR", "18"))
 LATE_MEAL = os.environ.get("JARVIS_LATE_MEAL", "21:00").strip()
-BACKFILL_DAYS = int(os.environ.get("JARVIS_HEALTH_BACKFILL", "14"))
+BACKFILL_DAYS = int(os.environ.get("JARVIS_HEALTH_BACKFILL", "30"))   # Jarvis off for weeks: Garmin still has the days
 PATTERN_DAYS = int(os.environ.get("JARVIS_PATTERN_DAYS", "42"))
 ENABLED = os.environ.get("JARVIS_REVIEW", "1").strip() not in ("0", "false", "no", "off")
 _LOCK = threading.Lock()
@@ -140,6 +141,14 @@ def fetch_day(g, day):
     st = g.get_stats(day) or {}
     rec.update(steps=st.get("totalSteps"), rhr=st.get("restingHeartRate"), stress=st.get("averageStressLevel"),
                bb_low=st.get("bodyBatteryLowestValue"), bb_high=st.get("bodyBatteryHighestValue"))
+    # for the months-long view (health_history.py, 22.11.2026): fitness shows in these more than in steps
+    moderate, vigorous = st.get("moderateIntensityMinutes"), st.get("vigorousIntensityMinutes")
+    if moderate is not None or vigorous is not None:
+        rec["intensity_min"] = (moderate or 0) + 2 * (vigorous or 0)      # Garmin counts vigorous minutes twice
+    try:
+        rec["hrv"] = ((g.get_hrv_data(day) or {}).get("hrvSummary") or {}).get("lastNightAvg")
+    except Exception:  # noqa: BLE001 — older watches have no HRV; the rest of the day still counts
+        pass
     rounds = [a for a in (g.get_activities_by_date(day, day) or [])
               if "golf" in str((a.get("activityType") or {}).get("typeKey", "")).lower()]
     rec["golf"] = {"rounds": len(rounds), "minutes": round(sum(a.get("duration") or 0 for a in rounds) / 60)}
@@ -190,7 +199,7 @@ def week_stats(d, end):
         deep_min=_mean([r["deep_s"] / 60 for r in recs if r.get("deep_s")]),
         steps=_mean([r.get("steps") for r in recs]),
         steps_total=sum(r.get("steps") or 0 for r in recs),
-        stress=_mean([r.get("stress") for r in recs]),
+        stress=_mean([r.get("stress") for r in recs if (r.get("stress") or 0) >= 0]),   # Garmin: -1 = no data
         bb_high=_mean([r.get("bb_high") for r in recs]),
         golf_rounds=sum((r.get("golf") or {}).get("rounds", 0) for r in recs),
         golf_minutes=sum((r.get("golf") or {}).get("minutes", 0) for r in recs),
@@ -204,7 +213,7 @@ def _features(rec):
          "Alkohol": True if any(e.get("kind") == "alkohol" for e in log) else (False if log else None),
          "einer Golfrunde": (rec.get("golf") or {}).get("rounds", 0) > 0 if "golf" in rec else None,
          "über 10.000 Schritten": rec["steps"] >= 10000 if rec.get("steps") is not None else None,
-         "hohem Stress (Schnitt ab 40)": rec["stress"] >= 40 if rec.get("stress") is not None else None}
+         "hohem Stress (Schnitt ab 40)": rec["stress"] >= 40 if (rec.get("stress") or -1) >= 0 else None}
     return f
 
 
@@ -334,6 +343,8 @@ def step(now=None):
             fetch(now.date())
         except Exception as e:  # noqa: BLE001 — Garmin down, no login: the review says what is missing
             log.warning("Garmin nicht lesbar (%s)", e)
+        import health_history                       # months: the mirror in the vault and the monthly note
+        health_history.after_fetch(now.date())
     if now.weekday() == 6 and now.hour >= REVIEW_HOUR and background.claim("weekly-review", background.week_key(now.date())):
         review(now.date())
 

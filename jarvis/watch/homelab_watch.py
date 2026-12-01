@@ -51,13 +51,17 @@ MAX_PER_DAY = int(os.environ.get("JARVIS_HOMELAB_MAX_PER_DAY", "2"))
 ENABLED = os.environ.get("JARVIS_HOMELAB", "1").strip() not in ("0", "false", "no", "off")
 LEARN_SAMPLES = 7 * 24            # one week of hourly samples before outliers count
 # pi_load: 5-minute average on a Pi 4 (4 cores); planned jobs (Restore Probe 08:00, updates) reach ~5
-LIMITS = {"pi_temp": 75, "pi_disk": 90, "pi_load": 6.0, "nas_temp": 60, "pc_gpu_temp": 85, "pc_disk": 92}
+LIMITS = {"pi_temp": 75, "pi_disk": 90, "pi_load": 6.0, "nas_temp": 60, "pc_gpu_temp": 85, "pc_disk": 92,
+          "pc_cpu_temp": 88, "pc_load": 12.0}     # Jarvis' own server (Linux): processor and 5-minute load
 HISTORY = pathlib.Path(os.environ.get("JARVIS_HOMELAB_HISTORY", ROOT / "logs" / "homelab_events.jsonl"))
 # how far above normal an outlier must be (absolute), so 41 °C after a calm 38 °C stays quiet
-MIN_DELTA = {"pi_temp": 8, "pi_disk": 5, "pi_load": 2.5, "nas_temp": 6, "pc_gpu_temp": 10, "pc_disk": 5}
+MIN_DELTA = {"pi_temp": 8, "pi_disk": 5, "pi_load": 2.5, "nas_temp": 6, "pc_gpu_temp": 10, "pc_disk": 5,
+             "pc_cpu_temp": 15, "pc_load": 4.0}
 LABEL = {"pi_temp": ("die Temperatur des Pi", " Grad"), "pi_disk": ("die Belegung der Pi-Speicherkarte", " Prozent"),
          "pi_load": ("die Last auf dem Pi", ""), "nas_temp": ("die Temperatur des NAS", " Grad"),
          "pc_gpu_temp": ("die Grafikkarte", " Grad"), "pc_disk": ("die Belegung der Systemplatte", " Prozent"),
+         "pc_cpu_temp": ("die Prozessor-Temperatur des Jarvis-Servers", " Grad"),
+         "pc_load": ("die Last auf dem Jarvis-Server", ""),
          "nas_used": ("die Belegung des NAS", " Prozent")}
 
 
@@ -348,7 +352,7 @@ def _check(cfg=None):
 
 def check_pc(metrics):
     import infra
-    metrics.update({k: v for k, v in infra.pc_metrics().items() if k in ("pc_gpu_temp", "pc_disk")})
+    metrics.update({k: v for k, v in infra.pc_metrics().items() if k in ("pc_gpu_temp", "pc_disk", "pc_cpu_temp", "pc_load")})
     return []
 
 

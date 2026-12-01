@@ -12,11 +12,15 @@ from unittest import mock
 import listen_duck
 
 PE = "assist_satellite.wohnzimmer_home_assistant_voice_09fdba_assist_satellit"
+BED = "assist_satellite.respeaker_schlafzimmer_assist_satellit"
+SONOS = "media_player.bedroom"
+FIRE = "192.0.2.66:5555"
 
 
 def settle(limit=2.0):
     deadline = time.time() + limit
-    while time.time() < deadline and (listen_duck._STATE["pc"] or listen_duck._STATE["bar_muted"]):
+    while time.time() < deadline and (listen_duck._STATE["pc"] or listen_duck._STATE["bar_muted"]
+                                      or listen_duck._STATE["players"]):
         time.sleep(0.02)
     time.sleep(0.05)
 
@@ -30,6 +34,24 @@ class Fake:
         self.vol = {1: ("chrome.exe", 0.8), 2: ("python.exe", 1.0), 3: ("spotify.exe", 0.5)}
         self.bar = {"mute": "off"}
         self.bar_calls = []
+        self.players = {SONOS: ["playing", 0.42]}
+        self.player_calls = []
+        self.tvs = {FIRE: [True, 18]}
+        self.tv_calls = []
+
+    def tv(self, host):
+        return tuple(self.tvs[host])
+
+    def tv_set(self, host, vol):
+        self.tv_calls.append((host, vol))
+        self.tvs[host][1] = vol
+
+    def player(self, eid):
+        return tuple(self.players[eid])
+
+    def player_set(self, eid, vol):
+        self.player_calls.append((eid, vol))
+        self.players[eid][1] = vol
 
     def sessions(self):
         return [(k, n, (lambda k=k: self.vol[k][1]), (lambda v, k=k: self.vol.__setitem__(k, (self.vol[k][0], v))))
@@ -52,6 +74,15 @@ class ListenDuck(unittest.TestCase):
         self.p = [mock.patch.object(listen_duck, "_pc_sessions", self.f.sessions),
                   mock.patch.object(listen_duck, "_bar", self.f.soundbar),
                   mock.patch.object(listen_duck, "SOUNDBAR", "192.0.2.10"),
+                  mock.patch.object(listen_duck, "_player", self.f.player),
+                  mock.patch.object(listen_duck, "_player_set", self.f.player_set),
+                  mock.patch.object(listen_duck, "_held_elsewhere", lambda eid: eid in self.held),
+                  mock.patch.object(listen_duck, "PLAYERS", {"schlafzimmer": [SONOS]}),
+                  mock.patch.object(listen_duck, "DUCK_PLAYER", 0.08),
+                  mock.patch.object(listen_duck, "_tv", self.f.tv),
+                  mock.patch.object(listen_duck, "_tv_set", self.f.tv_set),
+                  mock.patch.object(listen_duck, "TVS", {}),
+                  mock.patch.object(listen_duck, "DUCK_TV", 0.1),
                   mock.patch.object(listen_duck, "ENABLED", True),
                   mock.patch.object(listen_duck, "GRACE_S", 0),
                   mock.patch.object(listen_duck, "QUIET_S", 0.05),
@@ -59,6 +90,7 @@ class ListenDuck(unittest.TestCase):
                   mock.patch.object(listen_duck, "_jarvis_talking", lambda: self.talking[0]),
                   mock.patch.object(listen_duck, "_area", lambda sat: self.areas.get(sat, ""))]
         self.areas = {}
+        self.held = set()
         for p in self.p:
             p.start()
 
@@ -114,8 +146,8 @@ class ListenDuck(unittest.TestCase):
         self.assertEqual(self.f.vol[1][1], 0.8)
 
     def test_a_satellite_without_the_room_in_its_id_counts_by_its_area(self):
-        # 20.11.2026: the re-flashed Voice PE is assist_satellite.home_assistant_voice_0ae557_assist_satellit
-        new = "assist_satellite.home_assistant_voice_0ae557_assist_satellit"
+        # 20.11.2026: the re-flashed Voice PE is assist_satellite.home_assistant_voice_a1b2c3_assist_satellit
+        new = "assist_satellite.home_assistant_voice_a1b2c3_assist_satellit"
         self.assertEqual(listen_duck.start(new), [])
         self.areas[new] = "wohnzimmer"
         self.assertEqual(listen_duck.start(new), ["PC x2", "Soundbar stumm"])
@@ -147,6 +179,106 @@ class ListenDuck(unittest.TestCase):
         self.assertEqual(self.f.bar["mute"], "off")
         self.assertFalse(listen_duck.STATE_FILE.exists())
         self.assertFalse(listen_duck.recover(), "nothing left: nothing to do")
+
+    def test_bedroom_satellite_turns_the_bedroom_speaker_down_and_back(self):
+        self.assertEqual(listen_duck.start(BED), [SONOS])
+        self.assertEqual(self.f.players[SONOS][1], 0.08)
+        self.assertEqual(self.f.vol[1][1], 0.8, "the PC is in the living room")
+        self.assertEqual(self.f.bar_calls, [])
+        self.talking[0] = True
+        listen_duck.end(BED)
+        time.sleep(0.3)
+        self.assertEqual(self.f.players[SONOS][1], 0.08, "still answering: the music stays down")
+        self.talking[0] = False
+        settle()
+        self.assertEqual(self.f.players[SONOS][1], 0.42)
+
+    def test_living_room_satellite_leaves_the_bedroom_speaker(self):
+        listen_duck.start(PE)
+        self.assertEqual(self.f.player_calls, [])
+
+    def test_bedroom_satellite_is_found_by_its_area(self):
+        new = "assist_satellite.respeaker_0a1b2c_assist_satellit"
+        self.areas[new] = "schlafzimmer"
+        self.assertEqual(listen_duck.start(new), [SONOS])
+
+    def test_a_silent_or_quiet_speaker_is_left_alone(self):
+        self.f.players[SONOS] = ["paused", 0.42]
+        self.assertEqual(listen_duck.start(BED), [])
+        listen_duck.end(BED)
+        settle()
+        self.f.players[SONOS] = ["playing", 0.09]
+        self.assertEqual(listen_duck.start(BED), [])
+        self.assertEqual(self.f.player_calls, [])
+
+    def test_a_speaker_he_turned_meanwhile_keeps_his_volume(self):
+        listen_duck.start(BED)
+        self.f.players[SONOS][1] = 0.3
+        listen_duck.end(BED)
+        settle()
+        self.assertEqual(self.f.players[SONOS][1], 0.3)
+
+    def test_a_speaker_the_hud_already_holds_down_is_not_touched(self):
+        self.held.add(SONOS)
+        self.assertEqual(listen_duck.start(BED), [])
+        self.assertEqual(self.f.player_calls, [])
+
+    def test_speaker_not_answering_changes_nothing(self):
+        def gone(eid):
+            raise OSError("timed out")
+        with mock.patch.object(listen_duck, "_player", gone):
+            self.assertEqual(listen_duck.start(BED), [])
+            listen_duck.end(BED)
+            settle()
+        self.assertEqual(self.f.player_calls, [])
+
+    def test_a_restart_in_between_brings_the_speaker_back(self):
+        listen_duck.start(BED)
+        listen_duck._STATE["timer"].cancel()
+        listen_duck._STATE.update(who=set(), players={}, timer=None)               # the process is gone
+        self.assertTrue(listen_duck.recover())
+        self.assertEqual(self.f.players[SONOS][1], 0.42)
+        self.assertFalse(listen_duck.STATE_FILE.exists())
+
+    def test_bedroom_fire_tv_goes_down_and_back(self):
+        with mock.patch.object(listen_duck, "TVS", {"schlafzimmer": [FIRE]}):
+            self.assertEqual(listen_duck.start(BED), [SONOS, "TV 192.0.2.66"])
+            self.assertEqual(self.f.tvs[FIRE][1], 2)
+            listen_duck.end(BED)
+            settle()
+        self.assertEqual(self.f.tvs[FIRE][1], 18)
+        self.assertEqual(self.f.players[SONOS][1], 0.42)
+
+    def test_fire_tv_asleep_or_turned_meanwhile(self):
+        with mock.patch.object(listen_duck, "TVS", {"schlafzimmer": [FIRE]}):
+            self.f.tvs[FIRE] = [False, 18]
+            self.assertNotIn("TV 192.0.2.66", listen_duck.start(BED))
+            listen_duck.end(BED)
+            settle()
+            self.assertEqual(self.f.tv_calls, [])
+            self.f.tvs[FIRE] = [True, 18]
+            listen_duck.start(BED)
+            self.f.tvs[FIRE][1] = 7               # the remote
+            listen_duck.end(BED)
+            settle()
+        self.assertEqual(self.f.tvs[FIRE][1], 7)
+
+    def test_fire_tv_survives_a_restart(self):
+        with mock.patch.object(listen_duck, "TVS", {"schlafzimmer": [FIRE]}):
+            listen_duck.start(BED)
+            listen_duck._STATE["timer"].cancel()
+            listen_duck._STATE.update(who=set(), players={}, tvs={}, timer=None)
+            self.assertTrue(listen_duck.recover())
+        self.assertEqual(self.f.tvs[FIRE][1], 18)
+
+    def test_tvs_setting(self):
+        self.assertEqual(listen_duck._tvs_cfg("Schlafzimmer=192.0.2.66, kueche=tv.local:5556, x=bad host"),
+                         {"schlafzimmer": ["192.0.2.66:5555"], "kueche": ["tv.local:5556"]})
+
+    def test_players_setting(self):
+        self.assertEqual(listen_duck._players_cfg("Schlafzimmer=media_player.a, schlafzimmer=media_player.b,"
+                                                  "kueche=media_player.c, x=light.d, =media_player.e"),
+                         {"schlafzimmer": ["media_player.a", "media_player.b"], "kueche": ["media_player.c"]})
 
     def test_events_run_in_order(self):
         listen_duck.on_change(change(PE, "idle", "listening"))

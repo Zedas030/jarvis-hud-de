@@ -29,6 +29,13 @@ import threading
 import time
 import urllib.request
 
+import pc_link
+
+# On the server (JARVIS_PC=remote) there is no graphics card to manage: the manager runs in the PC
+# agent, where the GPU voice, the GPU Whisper and Ollama live, and the server only asks it.
+_PC_OFF = {"ok": None, "text": "PC aus — Stimme (Piper) und Whisper laufen auf dem Server, ohne Grafikkarte",
+           "shed": [], "log": []}
+
 EVERY = int(os.environ.get("JARVIS_RESOURCE_SECONDS", "30"))
 RESERVE = int(os.environ.get("JARVIS_VRAM_RESERVE_MB", "1500"))
 HYSTERESIS = int(os.environ.get("JARVIS_VRAM_HYSTERESIS_MB", "1000"))
@@ -188,9 +195,19 @@ def gpu_allowed(kind):
     return free is None or free >= RESERVE + need
 
 
+@pc_link.on_pc("resources.ollama_touch", offline=None, timeout=2)
+def _ollama_touch():
+    STATE["ollama_used"] = time.time()
+
+
 def choose_ollama_model(configured):
     """(model, reason) for the next fallback answer."""
     STATE["ollama_used"] = time.time()
+    if pc_link.REMOTE:
+        try:
+            _ollama_touch()                  # the PC's manager must not unload the model in mid-answer
+        except pc_link.Failed:
+            pass
     loaded = dict(ollama_loaded())
     if configured in loaded:
         return configured, ""
@@ -205,6 +222,7 @@ def choose_ollama_model(configured):
     return configured, f"zu wenig Grafikspeicher — {configured} läuft teilweise auf der CPU (langsamer)"
 
 
+@pc_link.on_pc("resources.status", offline=_PC_OFF, timeout=3)
 def status():
     s = STATE.get("last") or {}
     if not s:
@@ -219,6 +237,7 @@ def status():
             "log": STATE["log"][-8:], "snapshot": s}
 
 
+@pc_link.on_pc("resources.describe", offline=_PC_OFF["text"] + ".", timeout=8)
 def describe():
     """German text for the resource_status tool."""
     st = status()
@@ -241,7 +260,7 @@ def step():
 
 
 def start():
-    if not ENABLED:
+    if not ENABLED or pc_link.REMOTE or pc_link.OFF:
         return
     import background
     background.loop("resources", EVERY, step, pausable=False)

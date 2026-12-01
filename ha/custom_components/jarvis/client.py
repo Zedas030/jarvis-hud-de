@@ -15,7 +15,7 @@ from aiohttp.abc import AbstractResolver
 from aiohttp.resolver import ThreadedResolver
 from yarl import URL
 
-from .const import CONNECT_TIMEOUT_S, DOWN_MEMORY_S, HEAR_TIMEOUT_S
+from .const import CONNECT_TIMEOUT_S, DOWN_MEMORY_S, HEAR_TIMEOUT_S, PROBE_TIMEOUT_S
 
 
 class JarvisError(Exception):
@@ -98,10 +98,17 @@ class JarvisClient:
         return await self._post("/api/ask", timeout or self._timeout,
                                 json={"text": text, "source": "ha", "room": room, "speak": speak})
 
-    async def hear(self, pcm: bytes, timeout: float = HEAR_TIMEOUT_S) -> dict:
+    async def hear(self, pcm: bytes, timeout: float = HEAR_TIMEOUT_S, cut: bool = False) -> dict:
         """16 kHz 16-bit mono PCM -> {"text", "status": ok|empty|error|warm, "ms"}. An empty `pcm` only
-        warms Jarvis' Whisper up. Raises JarvisUnreachable or JarvisAuthError."""
-        return await self._post("/api/hear", timeout, data=pcm,
+        warms Jarvis' Whisper up. `cut`: listening was stopped because the voice was not the user's (probe.py).
+        Raises JarvisUnreachable or JarvisAuthError."""
+        return await self._post("/api/hear?cut=1" if cut else "/api/hear", timeout, data=pcm,
+                                headers={"Content-Type": "audio/L16; rate=16000; channels=1"})
+
+    async def probe(self, pcm: bytes, timeout: float = PROBE_TIMEOUT_S) -> dict:
+        """A window of what the satellite hears right now -> {"voice": match|unsure|other|short|off, "score"}:
+        does it sound like the user? Raises JarvisUnreachable or JarvisAuthError."""
+        return await self._post("/api/hear?probe=1", timeout, data=pcm,
                                 headers={"Content-Type": "audio/L16; rate=16000; channels=1"})
 
     async def ping(self, timeout: float = 10) -> None:

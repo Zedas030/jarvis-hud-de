@@ -5,6 +5,7 @@ It is collected and sent to Jarvis' /api/hear in one go: 16 kHz mono is ~100 KB 
 crosses the LAN in milliseconds, and keeping it means the Pi's Whisper can get the very same audio when
 the PC is off. A warm-up call goes out the moment listening starts, so a Whisper that was freed while idle
 is loaded again before the user has finished the sentence.
+While it listens, probe.py asks Jarvis every 2 s whose voice it is and stops early when it is the TV.
 """
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .client import JarvisAuthError, JarvisClient, JarvisUnreachable
 from .const import DOMAIN, FALLBACK_STT, MAX_AUDIO_BYTES
+from .probe import Prober
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -67,14 +69,21 @@ class JarvisSpeechToText(stt.SpeechToTextEntity):
                                          stream: AsyncIterable[bytes]) -> stt.SpeechResult:
         warm = None if self._client.recently_down else asyncio.create_task(self._warm())
         audio = bytearray()
-        async for chunk in stream:
-            if len(audio) < MAX_AUDIO_BYTES:
-                audio += chunk[: MAX_AUDIO_BYTES - len(audio)]
+        prober = None if self._client.recently_down else Prober(self._client)
+        try:
+            async for chunk in stream:
+                if len(audio) < MAX_AUDIO_BYTES:
+                    audio += chunk[: MAX_AUDIO_BYTES - len(audio)]
+                if prober is not None and prober.feed(audio):
+                    break           # the TV, not him: what came so far still goes to Jarvis, who drops it
+        finally:
+            if prober is not None:
+                prober.close()
         if warm is not None:
             await warm
         if not self._client.recently_down:
             try:
-                out = await self._client.hear(bytes(audio))
+                out = await self._client.hear(bytes(audio), cut=bool(prober and prober.cut))
                 if out.get("status") != "error":
                     _LOGGER.debug("Jarvis heard %r in %s ms", out.get("text"), out.get("ms"))
                     return stt.SpeechResult(str(out.get("text") or ""), stt.SpeechResultState.SUCCESS)

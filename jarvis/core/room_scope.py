@@ -5,7 +5,12 @@ The room itself still comes from Home Assistant (whereabouts.py reads the helper
 Nutzer" keeps; that automation owns the hold times against radar ghosts). This module adds what a command needs:
 
   devices of a room   HA areas (Settings → Areas); config/home.json → room_scope.areas maps an area onto a room
-                      when HA's areas are finer than the presence rooms ({"Bad": "Schlafzimmer"})
+                      when HA's areas are finer than the presence rooms (empty since 27.11.2026)
+  room inside a room  room_scope.inside {"Bad": "Schlafzimmer"}: a room with its own devices and sensor that the
+                      presence helper reports as the outer room (the bath is reached through the bedroom). While the
+                      outer room's sensors are free and the inner one's is busy, commands mean the inner room; its
+                      answers come from the outer room's speaker. Until 27.11.2026 Bad was mapped onto Schlafzimmer
+                      in `areas`, so "Schlafzimmer, Licht an" also switched the bath LED (Nutzer: two rooms)
   how sure            the presence sensors right now (room_scope.sensors): the helper's room counts as sure unless
                       its sensors are free while another room's sensor is busy — then the user is probably walking
                       and a command that would hit different devices in the two rooms is asked back
@@ -92,6 +97,20 @@ def _room_for_area(area):
     return str(mapped or area)
 
 
+def _inside():
+    """{inner room: outer room} — rooms the presence helper reports as the room around them."""
+    m = _cfg().get("inside") or {}
+    return {str(k): str(v) for k, v in m.items()} if isinstance(m, dict) else {}
+
+
+def _outer(room):
+    """The room a room's speaker and presence belong to: the outer room for an inner one, else itself."""
+    if not room:
+        return room
+    inside = {k.lower(): v for k, v in _inside().items()}
+    return inside.get(room.lower(), room)
+
+
 def room_of(eid):
     if not enabled():
         return ""
@@ -142,6 +161,11 @@ def current(now=None):
         cands = sorted(busy) if busy else rooms()
         return {"room": "", "sure": False, "candidates": cands, "status": "ok"}
     lower = {b.lower() for b in busy or ()}
+    if room.lower() not in lower:
+        # the helper says "Schlafzimmer" while he is in the bath: the inner room whose sensor sees him wins
+        inner = [r for r, out in _inside().items() if out.lower() == room.lower() and r.lower() in lower]
+        if len(inner) == 1:
+            room = inner[0]
     sure = not busy or room.lower() in lower      # its own sensor busy, or nobody seen at all (asleep, still)
     cands = [room] + sorted(b for b in busy or () if b.lower() != room.lower())
     return {"room": room, "sure": sure, "candidates": [room] if sure else cands, "status": "ok"}
@@ -153,10 +177,10 @@ def answer_room(satellite_room=""):
     sees someone; with someone in several rooms the satellite's own room (its HA area). With nobody seen
     right now (sitting still, a radar gap) the presence helper's room — it holds the last room against
     ghosts — and only without that the satellite's room."""
-    own = _room_for_area(satellite_room)
+    own = _outer(_room_for_area(satellite_room))
     if not enabled():
         return own or whereabouts.room()
-    busy = _busy()
+    busy = {_outer(b) for b in _busy() or ()}      # the bath has no speaker: the bedroom's answers there
     if busy and len(busy) == 1:
         return next(iter(busy))
     if busy:
@@ -203,5 +227,5 @@ def line():
                 f"(Präsenzmelder). Bei Befehlen ohne Raum kurz fragen: „{' oder '.join(cur['candidates'])}?“")
     devs = _device_list(r)
     there = f" Geräte dort: {', '.join(devs)}." if devs else ""
-    return (f"Aufenthaltsort: {who} ist gerade {article} {r} (Präsenzmelder; Bad und Schlafzimmer zählen als ein "
-            f"Raum).{there} Befehle ohne Raumangabe („Licht an“, „wärmer“, „Sag durch“) gelten für diesen Raum.")
+    return (f"Aufenthaltsort: {who} ist gerade {article} {r} (Präsenzmelder).{there} Befehle ohne Raumangabe "
+            f"(„Licht an“, „wärmer“, „Sag durch“) gelten für diesen Raum.")

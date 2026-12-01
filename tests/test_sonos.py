@@ -248,5 +248,111 @@ class Hold(unittest.TestCase):
         self.assertEqual(fake.sets, [])
 
 
+class FakeSonos:
+    """HA for the music guard: one player, snapshot/restore/play/volume as services."""
+    def __init__(self, state="playing", cid="x-sonos-spotify:spotify%3atrack%3aabc", vol=0.3):
+        self.state, self.cid, self.vol, self.calls = state, cid, vol, []
+        self.snap = None
+
+    def __call__(self, path, body=None):
+        if path.startswith("/api/states/"):
+            return json.dumps({"state": self.state, "attributes": {
+                "media_content_id": self.cid, "volume_level": self.vol}}).encode()
+        service = path.rsplit("/", 2)[-2] + "." + path.rsplit("/", 1)[-1]
+        self.calls.append(service)
+        if service == "sonos.snapshot":
+            self.snap = (self.state, self.cid, self.vol)
+        elif service == "sonos.restore" and self.snap:
+            self.state, self.cid, self.vol = self.snap
+        elif service == "media_player.play_media" and body.get("announce") and getattr(self, "replace", False):
+            self.state, self.cid = "playing", body["media_content_id"]     # overlay refused: the clip replaced it
+        elif service == "media_player.volume_set":
+            self.vol = body["volume_level"]
+        return b"{}"
+
+
+@mock.patch.object(sonos, "HA_TOKEN", "t")
+@mock.patch.object(sonos, "MUSIC_GUARD", True)
+@mock.patch.object(sonos, "GUARD_SETTLE_S", 0.2)
+@mock.patch.object(sonos, "GUARD_POLL_S", 0.05)
+@mock.patch.object(sonos, "RESTORE_CHECK_S", 0)
+@mock.patch.object(sonos, "LIVE_IDLE_S", 0.3)
+class MusicBack(unittest.TestCase):
+    EID = "media_player.schlafzimmer"
+
+    def setUp(self):
+        sonos.stop(self.EID)                 # a live stream of an earlier test nobody fetched would keep speaking()
+        sonos._GUARDS.clear()
+
+    def tearDown(self):
+        sonos._GUARDS.clear()
+        sonos.stop(self.EID)
+
+    def _wait(self):
+        import threading
+        for t in [t for t in threading.enumerate() if t.name == "sonos-music-back"]:
+            t.join(10)
+            self.assertFalse(t.is_alive(), "guard never finished")
+
+    def test_replaced_music_comes_back_after_the_answer(self):
+        # 26.11.2026 13:53: the Sonos played Jarvis' stream as a normal title, the song was gone afterwards
+        fake = FakeSonos()
+        fake.replace = True
+        with mock.patch.object(sonos, "_ha", side_effect=fake):
+            sonos.play(self.EID, _mp3(0.1), "audio/mpeg", "Der Fernseher ist an.")
+            self.assertTrue(sonos._CLIP.search(fake.cid))
+            fake.state = "idle"                              # the clip has ended
+            self._wait()
+        self.assertEqual(fake.calls[:2], ["sonos.snapshot", "media_player.play_media"])
+        self.assertIn("sonos.restore", fake.calls)
+        self.assertEqual((fake.state, fake.cid), ("playing", "x-sonos-spotify:spotify%3atrack%3aabc"))
+
+    def test_overlay_worked_nothing_restored(self):
+        fake = FakeSonos()
+        with mock.patch.object(sonos, "_ha", side_effect=fake):
+            sonos.play(self.EID, _mp3(0.1), "audio/mpeg")
+            self._wait()
+        self.assertIn("sonos.snapshot", fake.calls)
+        self.assertNotIn("sonos.restore", fake.calls)
+
+    def test_paused_by_the_user_stays_paused(self):
+        fake = FakeSonos()
+        with mock.patch.object(sonos, "_ha", side_effect=fake):
+            sonos.play(self.EID, _mp3(0.1), "audio/mpeg")
+            fake.state = "paused"                            # "Musik aus" while he spoke
+            self._wait()
+        self.assertNotIn("sonos.restore", fake.calls)
+
+    def test_no_music_no_snapshot(self):
+        for state, cid in (("idle", ""), ("playing", "http://192.0.2.1:8123/local/jarvis/voegel.ogg"),
+                           ("playing", "http://192.0.2.5:8723/sonos/live/" + "a" * 32 + ".mp3")):
+            fake = FakeSonos(state=state, cid=cid)
+            with mock.patch.object(sonos, "_ha", side_effect=fake):
+                self.assertFalse(sonos.guard_music(self.EID))
+            self.assertEqual(fake.calls, [], (state, cid))
+
+    def test_ducked_volume_goes_back_up(self):
+        import listen_duck
+        fake = FakeSonos(vol=listen_duck.DUCK_PLAYER)        # snapshot taken while the satellite listened
+        fake.replace = True
+        with mock.patch.object(sonos, "_ha", side_effect=fake), \
+                mock.patch.dict(listen_duck._STATE["players"], {self.EID: 0.3}):
+            sonos.play(self.EID, _mp3(0.1), "audio/mpeg")
+            listen_duck._STATE["players"].pop(self.EID)       # listen_duck gave up before the restore
+            fake.state = "idle"
+            self._wait()
+        self.assertIn("sonos.restore", fake.calls)
+        self.assertAlmostEqual(fake.vol, 0.3)
+
+    def test_sentences_share_one_guard(self):
+        fake = FakeSonos()
+        with mock.patch.object(sonos, "_ha", side_effect=fake):
+            sonos.say(self.EID, iter([_mp3(0.2)]), "audio/mpeg")
+            sonos.say(self.EID, iter([_mp3(0.1)]), "audio/mpeg")
+            sonos.stop(self.EID)
+            self._wait()
+        self.assertEqual(fake.calls.count("sonos.snapshot"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

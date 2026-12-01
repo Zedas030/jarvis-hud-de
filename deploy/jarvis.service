@@ -1,0 +1,23 @@
+# Jarvis as a systemd service. Do not copy by hand: deploy/install-service.sh fills in
+# the user and the folder and installs it as /etc/systemd/system/jarvis.service.
+[Unit]
+Description=Jarvis voice assistant (HUD server, voice engine, watchers)
+Documentation=file://__ROOT__/docs/installation.md
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__ROOT__
+ExecStart=__ROOT__/start-jarvis.sh
+# server.py supervises its own child (restart after a code change or a crash); systemd only
+# brings the supervisor back if it gives up or the machine restarts.
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=20
+StandardOutput=append:__ROOT__/logs/console.log
+StandardError=inherit
+
+[Install]
+WantedBy=multi-user.target

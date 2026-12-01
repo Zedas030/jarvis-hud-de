@@ -22,6 +22,7 @@ Welche Zeilen in Ihrer Installation aktiv sind, zeigt `scripts/data_flows.py` od
 | Google Text-to-Speech (Sprachausgabe) | Der Text, den Jarvis spricht. | google aus TTS_CHAIN nehmen. |
 | Microsoft Edge-Stimmen (Sprachausgabe) | Der Text, den Jarvis spricht (kostenloser Dienst, ohne Konto). | edge aus TTS_CHAIN nehmen. |
 | Fish Audio / ElevenLabs (Spracherkennung) | Die Tonaufnahme Ihres Satzes — nur wenn die Erkennung ausdrücklich auf einen Cloud-Dienst gestellt ist. Standard ist Whisper auf dem eigenen PC. | JARVIS_STT=local (oder auto mit installiertem faster-whisper). |
+| Groq (Spracherkennung ohne Grafikkarte) | Die Tonaufnahme Ihres fertigen Satzes — nur wenn Jarvis auf einem Server ohne Grafikkarte läuft und der PC aus ist. Ist der PC an, hört Whisper auf dessen Grafikkarte und nichts verlässt das Haus. | WHISPER_CLOUD_FALLBACK leeren; dann hört das kleine Modell auf dem Server. |
 | Amazon Alexa (Echo als Lautsprecher) | Der Text der Antwort, wenn ein Echo sie vorliest: über Home Assistant an Amazon. | Den Echo in config/home.json als Lautsprecher austragen. |
 
 ## Dienste

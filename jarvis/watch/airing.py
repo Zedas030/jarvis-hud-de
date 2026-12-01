@@ -111,6 +111,8 @@ def _history(entity_id, days=3):
     start = (dt.datetime.now().astimezone() - dt.timedelta(days=days)).isoformat()
     q = (f"/api/history/period/{urllib.parse.quote(start)}?filter_entity_id={entity_id}"
          "&minimal_response&no_attributes")
+    if not briefing.HA_TOKEN:       # never ask without a token: HA counts that as a failed login
+        return []
     req = urllib.request.Request(briefing.HA_URL + q, headers={"Authorization": f"Bearer {briefing.HA_TOKEN}"})
     with urllib.request.urlopen(req, timeout=20) as r:
         rows = (json.loads(r.read() or b"[]") or [[]])[0]
@@ -167,8 +169,16 @@ def mould_check(states_list, now=None):
     return said
 
 
+# A question about humidity that is not "how wet is it now" — "Bekomme ich die Luftfeuchtigkeit runter, wenn ich
+# die Heizung anmache?" (27.11.2026) got the room figures instead of an answer. Those go to Claude.
+_NOT_STATUS = re.compile(r"\b(wenn|falls|warum|wieso|weshalb|heizung|heizen|heize|hilft|helfen|bringt|runter|senken|"
+                         r"reduzier\w*|weniger|trocken\w*|grundsätzlich|eigentlich|schimmel|woher|kommt|erklär\w*)\b")
+
+
 def handle(n):
     if not re.search(r"\b(soll ich lüften|lohnt sich (das )?lüften|lüften lohnt|wie feucht|luftfeuchtigkeit|luftfeuchte)\b", n):
+        return None
+    if len(n.split()) > 12 or _NOT_STATUS.search(n):
         return None
     import briefing
     data = rooms({s["entity_id"]: s for s in briefing._ha_states()})

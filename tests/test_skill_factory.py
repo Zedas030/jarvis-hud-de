@@ -39,7 +39,41 @@ class Factory(unittest.TestCase):
         self.assertEqual(learning.alias("leselampe aus"), [])
         self.assertEqual(proposals.pending(), [])            # once is not yet a habit
 
+    def test_recurring_goes_live_by_itself(self):
+        """23.11.2026: he chose that a wording Claude resolved twice the same way holds without a card."""
+        learning.observe("Mach die Leselampe aus", SWITCH)
+        self.assertEqual(learning.alias("leselampe"), [])
+        learning.observe("Leselampe aus bitte", SWITCH)
+        self.assertEqual(learning.alias("leselampe an"), ["light.leselampe"])
+        self.assertEqual(proposals.pending(), [])
+        self.assertIn("allein", learning.note("leselampe"))
+        self.assertEqual(sf.history("leselampe")[-1]["after"]["how"], "auto")
+
+    def test_auto_stops_at_the_checks(self):
+        bad = [("home_control", {"entity_id": "light.weg", "service": "turn_off"})]
+        learning.observe("Mach das Ding aus", bad)
+        learning.observe("Das Ding aus", bad)
+        self.assertEqual(learning.alias("ding"), [])
+        self.assertEqual(proposals.pending()[0]["kind"], "skill")      # a card says what is wrong
+
+    def test_old_card_closes_when_it_goes_live(self):
+        sf.AUTO = False
+        try:
+            learning.observe("Mach die Leselampe aus", SWITCH)
+            learning.observe("Leselampe aus bitte", SWITCH)
+            self.assertEqual(len(proposals.pending()), 1)
+        finally:
+            sf.AUTO = True
+        learning.observe("Leselampe aus", SWITCH)
+        self.assertEqual(learning.alias("leselampe"), ["light.leselampe"])
+        self.assertEqual(proposals.pending(), [])
+
+    def test_room_said_twice_is_one_wording(self):
+        self.assertEqual(learning.key("Schlafzimmerlicht im Schlafzimmer an"), learning.key("Schlafzimmerlicht an"))
+
     def test_recurring_becomes_proposal_and_card_activates(self):
+        sf.AUTO = False
+        self.addCleanup(setattr, sf, "AUTO", True)
         learning.observe("Mach die Leselampe aus", SWITCH)
         learning.observe("Leselampe aus bitte", SWITCH)
         p = proposals.pending()[0]

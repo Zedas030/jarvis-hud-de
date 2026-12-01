@@ -36,6 +36,25 @@ def starts_listening(data):
     return eid if new == "listening" and old != "listening" else ""
 
 
+def stops_listening(data):
+    """A satellite going from "listening" straight back to "idle" (stopped on the device, nothing was heard:
+    a second "Jarvis", the 5-s timeout) -> its entity id, else ""."""
+    eid = str((data or {}).get("entity_id") or "")
+    if not eid.startswith("assist_satellite."):
+        return ""
+    new = ((data.get("new_state") or {}).get("state")) or ""
+    old = ((data.get("old_state") or {}).get("state")) or ""
+    return eid if old == "listening" and new == "idle" else ""
+
+
+def _ended(satellite):
+    try:
+        import wake_learn
+        wake_learn.ended(satellite)
+    except Exception as e:  # noqa: BLE001
+        log.warning("wake_learn: %s", str(e)[:120])
+
+
 def on_change(data):
     """Called by ha_events for every state change. Never raises, never blocks."""
     try:
@@ -55,6 +74,9 @@ def on_change(data):
             wake_learn.woke(heard)
         except Exception as e:  # noqa: BLE001
             log.warning("wake_learn: %s", str(e)[:120])
+    gone = stops_listening(data)
+    if gone:                            # asks Home Assistant what its VAD heard: not in the event loop
+        threading.Thread(target=_ended, args=(gone,), daemon=True, name="wake-learn-ended").start()
     eid = heard if ENABLED else ""
     if eid:
         threading.Thread(target=_hush_and_tell, args=(eid,), daemon=True, name="satellite-hush").start()

@@ -152,10 +152,36 @@ def _days_between(a, b):
         return 0
 
 
-def describe(query, limit=6):
-    """Text for the tool memory_search."""
-    hits = search(query, limit)
-    return "\n".join(f"· {h['title']}: {h['snippet'][:220]}" for h in hits)
+def describe(query, limit=8):
+    """Text for the tool memory_search: word hits and meaning hits (memory_vec.py) merged by rank.
+    Words find names and rare terms ("Fritzbox", "Spielrechtsvertrag"); meaning finds what was said in other
+    words ("Golftraining" → the note Golf and a scorecard; the words alone found "letztes Update"). Both lists
+    count the same (reciprocal rank fusion), and Claude picks from the merged lines."""
+    words = search(query, limit)
+    try:
+        import memory_vec
+        meaning = memory_vec.search(query, limit)
+    except Exception:  # noqa: BLE001 — the meaning search is a bonus, the words always answer
+        meaning = []
+    fused = {}
+    for hits, text_of in ((words, lambda h: h["snippet"]),
+                          (meaning, lambda h: h["text"].split(": ", 1)[-1] if h["kind"] == "note" else h["text"])):
+        for rank, h in enumerate(hits):
+            f = fused.setdefault(h["title"], {"title": h["title"], "score": 0.0, "snippet": " ".join(text_of(h).split())})
+            f["score"] += 1.0 / (60 + rank)
+    best = sorted(fused.values(), key=lambda f: -f["score"])[:limit]
+    return "\n".join(f"· {h['title']}: {h['snippet'][:220]}" for h in best)
+
+
+def rows():
+    """Every indexed row (title, body, kind, day, ref) — the source of the meaning search (memory_vec.py)."""
+    refresh()
+    with _LOCK:
+        con = _db()
+        try:
+            return con.execute("SELECT title, body, kind, day, ref FROM mem").fetchall()
+        finally:
+            con.close()
 
 
 def stats():

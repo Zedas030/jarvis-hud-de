@@ -17,6 +17,9 @@ Screen     Only when asked. A screenshot of the active window (or the whole
            (JARVIS_SCREEN_BLOCK adds patterns).
 Scripts    Only names from config/scripts.json, never free commands; always with a
            confirmation card (policy CONFIRM), with a time limit.
+
+All of this is the user's PC. On the server (JARVIS_PC=remote) the functions marked @on_pc run
+there through pc_link; while the PC is off they answer with a plain sentence.
 """
 import ctypes
 import ctypes.wintypes as wt
@@ -30,7 +33,10 @@ import time
 import zipfile
 
 import hostos
+import pc_link
 
+PC_OFF = "Der PC ist aus, Sir."
+_NO_FILES = "Der PC ist aus, Sir — an die Dateien dort komme ich gerade nicht."
 ROOT = pathlib.Path(__file__).resolve().parents[2]      # the repository (this file: jarvis/<group>/)
 _HOME = pathlib.Path.home()
 FILE_ROOTS = [pathlib.Path(os.path.expandvars(os.path.expanduser(p.strip())))
@@ -150,6 +156,7 @@ def place(hwnd, position, monitor=1):
     return True
 
 
+@pc_link.on_pc("desktop.arrange", offline=PC_OFF, timeout=25)
 def arrange(app, position="links", monitor=1, wait=10):
     """Moves the app's window; waits up to `wait` s for a just-opened app. Returns German text."""
     position = _position(position)
@@ -182,9 +189,33 @@ _ARRANGE = re.compile(
     r"(?: (?:auf |an )?(?:den )?(?:monitor|bildschirm) (\d))?$")
 
 
+# Window words for the PC-off case: with the PC on, find_window decides; with it off, "Heizung links" or
+# "Wohnzimmer links" must reach the house handlers instead of "Der PC ist aus" (25.11.2026, server move).
+_WINDOWISH = re.compile(r"\b(fenster|monitor|bildschirm|spotify|chrome|opera|browser|code|vs code|discord|steam|obs|"
+                        r"streamlabs|explorer|word|excel|outlook|teams|edge|firefox|terminal|powershell|whatsapp|"
+                        r"telegram|notepad|editor|youtube|twitch|bambu|orca|cura|fusion)\b")
+
+
+def _plan_offline(n):
+    """The PC is off: say so when the sentence is clearly a window command, otherwise stay out of it."""
+    parts = re.split(r"\s+und\s+", n.strip(" .!"))
+    ok = all(_ARRANGE.match(p.strip()) for p in parts) and _WINDOWISH.search(n)
+    return PC_OFF if ok else None
+
+
 def handle(n):
     """Local router hook: 'Spotify nach rechts', 'Chrome links und Code rechts'. Reply or None."""
-    if not IS_WIN or not re.search(r"\b(links|rechts|oben|unten|mitte|vollbild|maximier|monitor \d)", n):
+    if not re.search(r"\b(links|rechts|oben|unten|mitte|vollbild|maximier|monitor \d)", n):
+        return None
+    try:
+        return _handle_pc(n)
+    except pc_link.Failed:
+        return None
+
+
+@pc_link.on_pc("desktop.handle", offline=_plan_offline, timeout=15)
+def _handle_pc(n):
+    if not IS_WIN:
         return None
     parts = re.split(r"\s+und\s+", n.strip(" .!"))
     plan = []
@@ -209,6 +240,7 @@ def _inside_roots(path):
     return any(real == r or r in real.parents for r in (pathlib.Path(os.path.realpath(x)) for x in FILE_ROOTS))
 
 
+@pc_link.on_pc("desktop.search", offline=_NO_FILES, timeout=40)
 def search(query, limit=15, max_files=20000):
     words = [w for w in re.split(r"[\s_.-]+", (query or "").lower()) if len(w) > 1]
     if not words:
@@ -246,6 +278,7 @@ def _size(n):
     return f"{n / 1e6:.1f} MB" if n > 1e6 else f"{max(1, n // 1000)} kB"
 
 
+@pc_link.on_pc("desktop.read", offline=_NO_FILES, timeout=40)
 def read(path, max_chars=8000):
     import privacy
     p = pathlib.Path(os.path.expandvars(os.path.expanduser((path or "").strip().strip('"'))))
@@ -272,6 +305,7 @@ def read(path, max_chars=8000):
 
 # ── clipboard ────────────────────────────────────────────────
 
+@pc_link.on_pc("desktop.clipboard", offline="Der PC ist aus, Sir — die Zwischenablage ist dort.")
 def clipboard(max_chars=6000):
     if not IS_WIN:
         return "Zwischenablage gibt es nur unter Windows."
@@ -316,6 +350,14 @@ def _foreground_title():
     return hwnd, buf.value
 
 
+@pc_link.on_pc("desktop.foreground_title", offline="", timeout=3)
+def foreground_title():
+    """Title of the window the user has in front on his PC, '' when unknown or the PC is off."""
+    return _foreground_title()[1] or ""
+
+
+@pc_link.on_pc("desktop.screen_text", offline="Der PC ist aus, Sir — es gibt gerade keinen Bildschirm zu lesen.",
+               timeout=50)
 def screen_text(whole=False):
     """OCR of the active window (or the whole screen). Text only, image stays local and is deleted."""
     if not IS_WIN:
@@ -354,6 +396,7 @@ def scripts():
     return {k.lower(): v for k, v in data.items() if not k.startswith("_") and isinstance(v, dict) and v.get("path")}
 
 
+@pc_link.on_pc("desktop.script_list", offline="Der PC ist aus, Sir — die Skripte liegen dort.")
 def script_list():
     s = scripts()
     if not s:
@@ -361,6 +404,7 @@ def script_list():
     return "\n".join(f"- {k}: {v.get('beschreibung', '')}" for k, v in s.items())
 
 
+@pc_link.on_pc("desktop.script_run", offline="Der PC ist aus, Sir — die Skripte liegen dort.", timeout=320)
 def script_run(name):
     s = scripts().get((name or "").lower().strip())
     if not s:

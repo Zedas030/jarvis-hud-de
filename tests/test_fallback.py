@@ -134,7 +134,7 @@ class Chain(unittest.TestCase):
         evs, reply = self.run_chain(["memory"], message="Was weißt du über Anna?")
         self.assertEqual(reply, "Nichts über Anna gemerkt.")
         names = {t["function"]["name"] for t in SEEN[0][1]["tools"]}
-        self.assertEqual(names, {"memory_search", "memory_read", "memory_save"})
+        self.assertEqual(names, {"memory_search", "memory_read", "memory_save", "learn_word"})
         tool_msg = SEEN[1][1]["messages"][-1]
         self.assertEqual(tool_msg["role"], "tool")
         self.assertTrue(tool_msg["content"])

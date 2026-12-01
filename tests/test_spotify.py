@@ -364,3 +364,49 @@ class RoomViaHomeAssistant(unittest.TestCase):
         text = self.music({"action": "transfer", "room": "Bad"})
         self.assertIn("kennt kein Gerät", text)
         self.assertEqual(self.ha, [])
+
+
+class PlayContext(unittest.TestCase):
+    """A sleeping soundbar answers the first play with 404 although Spotify lists it (26.11.2026)."""
+
+    def setUp(self):
+        self.saved = (spotify._api, spotify.CLIENT_ID, spotify.PLAY_WAKE_S)
+        spotify.CLIENT_ID, spotify.PLAY_WAKE_S = "test", 0
+        spotify.save_token({"refresh_token": "r"})
+        self.calls, self.answers = [], []
+
+        def api(method, path, retry=True, body=None):
+            self.calls.append((method, path, body))
+            if path.startswith("/me/player/play"):
+                return self.answers.pop(0) if self.answers else 204, None
+            return 204, None
+        spotify._api = api
+
+    def tearDown(self):
+        spotify._api, spotify.CLIENT_ID, spotify.PLAY_WAKE_S = self.saved
+
+    def plays(self):
+        return [c for c in self.calls if c[1].startswith("/me/player/play")]
+
+    def test_first_404_wakes_the_device_and_asks_again(self):
+        self.answers = [404]
+        self.assertTrue(spotify.play_context("spotify:user:u:collection", "wz"))
+        self.assertEqual(len(self.plays()), 2)
+        self.assertIn(("PUT", "/me/player", {"device_ids": ["wz"], "play": False}), self.calls)
+        self.assertEqual(self.plays()[0], ("PUT", "/me/player/play?device_id=wz",
+                                           {"context_uri": "spotify:user:u:collection"}))
+
+    def test_gives_up_after_three_tries(self):
+        self.answers = [404, 404, 404, 404]
+        self.assertFalse(spotify.play_context("spotify:user:u:collection", "wz"))
+        self.assertEqual(len(self.plays()), spotify.PLAY_TRIES)
+        self.assertEqual(spotify.STATUS["error"], "play_context 404")
+
+    def test_other_errors_are_final(self):
+        self.answers = [403]
+        self.assertFalse(spotify.play_context("spotify:playlist:p", "wz"))
+        self.assertEqual(len(self.plays()), 1)
+
+    def test_plain_start_works_at_once(self):
+        self.assertTrue(spotify.play_context("spotify:playlist:p"))
+        self.assertEqual(self.calls, [("PUT", "/me/player/play", {"context_uri": "spotify:playlist:p"})])

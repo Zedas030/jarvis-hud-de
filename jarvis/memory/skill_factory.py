@@ -1,11 +1,13 @@
 """
-Skill factory: what the router learns becomes a draft first, never an active rule.
+Skill factory: what the router learns becomes a draft first, never an active rule at once.
 
   1. learning.observe stores a wording Claude had to resolve ("Leselampe aus" →
      light.leselampe) as a draft in config/learned.json → "drafts".
-  2. Seen JARVIS_SKILL_MIN_SEEN (2) times, the draft becomes a proposal
-     (proposals.py, kind "skill") — the user accepts it on a card.
-  3. Accepting runs checks first (check): the devices exist and may be switched,
+  2. Seen JARVIS_SKILL_MIN_SEEN (2) times with the same devices, the draft goes live by
+     itself once the checks pass (the user's choice of 23.11.2026: "dass er das über die Zeit
+     rafft"); a draft the checks stop becomes a proposal (proposals.py, kind "skill") instead.
+     JARVIS_SKILL_AUTO=0: every recurring draft is a card, as before.
+  3. Activating runs checks first (check): the devices exist and may be switched,
      no routine trigger uses the wording, an existing rule with other devices is
      reported as a replacement. Checks only read — they never switch anything.
   4. Only then the rule goes live (learning "aliases"). Every activation, change
@@ -26,6 +28,7 @@ import learning
 ROOT = pathlib.Path(__file__).resolve().parents[2]      # the repository (this file: jarvis/<group>/)
 HISTORY = pathlib.Path(os.environ.get("JARVIS_LEARNED_HISTORY", str(learning.PATH).replace(".json", ".history.jsonl")))
 MIN_SEEN = int(os.environ.get("JARVIS_SKILL_MIN_SEEN", "2"))
+AUTO = os.environ.get("JARVIS_SKILL_AUTO", "1").strip().lower() not in ("0", "off", "aus", "false", "no", "nein")
 SWITCHABLE = {"light", "switch", "fan", "media_player", "scene"}
 
 
@@ -48,7 +51,18 @@ def draft_seen(key):
     """Called by learning.observe after storing a draft: propose it once it recurs. Returns the proposal id or None."""
     import proposals
     d = (learning.load().get("drafts") or {}).get(key)
-    if not d or d.get("seen", 0) < MIN_SEEN or d.get("proposed"):
+    if not d or d.get("seen", 0) < MIN_SEEN:
+        return None
+    if AUTO and not check(key)[0]:
+        pid = d.get("proposed")
+        activate(key, how="auto")
+        if pid:
+            try:
+                proposals.resolve(pid, "auto")            # the old card has nothing left to decide
+            except Exception:  # noqa: BLE001
+                pass
+        return None
+    if d.get("proposed"):
         return None
     pid = proposals.add("skill", f"Gelernte Formulierung „{d['example']}“",
                         f"{d['seen']}× musste Claude das auflösen; künftig ginge es lokal ohne Tokens.",
@@ -100,7 +114,7 @@ def check(key, entities=None):
     return problems, notes
 
 
-def activate(key):
+def activate(key, how="karte"):
     """Turns a draft into a live rule after the checks. Returns German text."""
     data = dict(learning.load())
     drafts = dict(data.get("drafts") or {})
@@ -114,16 +128,21 @@ def activate(key):
     before = aliases.get(key)
     version = (before or {}).get("version", 0) + 1
     aliases[key] = {"entities": d["entities"], "learned": time.strftime("%Y-%m-%d"), "example": d["example"],
-                    "version": version}
+                    "version": version, "how": how}
     drafts.pop(key)
     data.update(aliases=aliases, drafts=drafts)
     learning._save(data)
     _history("activate", key, before, aliases[key], " ".join(notes))
+    if how == "auto":
+        return f"Gemerkt: „{d['example']}“ kann ich ab jetzt allein."
     return f"Aktiv: „{d['example']}“ geht jetzt lokal (Version {version})." + (" " + " ".join(notes) if notes else "")
 
 
 def undo(text):
-    """Restores the previous version of a rule, or removes it. `text`: words of the wording."""
+    """Restores the previous version of a rule, or removes it. `text`: words of the wording, or a learned word."""
+    forgot = learning.forget_word(text or "")
+    if forgot:
+        return forgot
     want = learning.key(text or "")
     data = dict(learning.load())
     aliases = dict(data.get("aliases") or {})
@@ -156,6 +175,10 @@ def listing():
     for k, v in sorted((data.get("drafts") or {}).items()):
         out.append(f"Entwurf ({v.get('seen', 1)}×{', vorgeschlagen' if v.get('proposed') else ''}): "
                    f"„{v.get('example', k)}“ → {', '.join(v.get('entities', []))}")
+    for k, v in sorted((data.get("words") or {}).items()):
+        out.append(f"Wort ({v.get('how', '?')}, {v.get('learned', '?')}): „{k}“ heißt „{v.get('means')}“")
+    for k, v in sorted((data.get("word_drafts") or {}).items()):
+        out.append(f"Wort-Entwurf ({v.get('seen', 1)}×): „{k}“ heißt wohl „{v.get('means')}“")
     for k, v in sorted((data.get("choices") or {}).items()):
         out.append(f"Rückfrage beantwortet ({v.get('at', '?')}): „{v.get('example', k)}“ → {', '.join(v.get('entities', []))}")
     return "\n".join(out) or "Noch nichts gelernt."

@@ -23,6 +23,7 @@ import time
 import urllib.request
 
 import hostos
+import pc_link
 
 PHONE = os.environ.get("JARVIS_PHONE_NOTIFY", "").strip()
 PHONE_LEVEL = os.environ.get("JARVIS_PHONE_PUSH", "critical").strip().lower()   # critical | all | off
@@ -53,6 +54,9 @@ def gpu():
                                      vram_total=float(parts[3]), temp=float(parts[4])))
                 except ValueError:
                     pass
+    if not rows and pc_link.REMOTE:
+        # the server has no graphics card of its own: the PC's (Whisper, the local voice) while it is on
+        rows = list(pc_link.state("gpu", []) or [])
     return rows
 
 
@@ -78,26 +82,57 @@ def pc_metrics():
         m["pc_vram"] = round(g[0]["vram_used"] * 100 / max(g[0]["vram_total"], 1))
         m["pc_gpu_temp"] = g[0]["temp"]
     try:
-        m["pc_disk"] = psutil.disk_usage(os.environ.get("SystemDrive", "C:") + "\\").percent
+        m["pc_disk"] = psutil.disk_usage(os.environ.get("SystemDrive", "C:") + "\\" if hostos.IS_WIN else "/").percent
     except OSError:
         pass
+    if not hostos.IS_WIN:
+        # Jarvis on a Linux server: its own processor temperature and load, for the homelab watcher
+        try:
+            temps = psutil.sensors_temperatures()
+            core = [t.current for t in (temps.get("coretemp") or temps.get("k10temp") or []) if t.current]
+            if core:
+                m["pc_cpu_temp"] = round(max(core), 1)
+            m["pc_load"] = round(os.getloadavg()[1], 2)          # 5-minute average
+        except (AttributeError, OSError):
+            pass
     return m
 
 
 def pc_status():
+    """This machine; on the server (JARVIS_PC=remote) the server first, then the user's PC."""
+    if not (pc_link.REMOTE or pc_link.OFF):
+        return _status_here()
+    lines = ["Server (hier läuft Jarvis):", _status_here(own_gpu=False)]
+    try:
+        lines += ["PC:", _status_pc()]
+    except pc_link.Offline:
+        lines.append("PC: ist aus.")
+    except pc_link.Failed as e:
+        lines.append(f"PC: antwortet nicht ({str(e)[:80]}).")
+    return "\n".join(lines)
+
+
+@pc_link.on_pc("infra.status_pc", timeout=15)
+def _status_pc():
+    return _status_here()
+
+
+def _status_here(own_gpu=True):
     import psutil
     vm = psutil.virtual_memory()
     up = dt.timedelta(seconds=int(time.time() - psutil.boot_time()))
     lines = [f"CPU {psutil.cpu_percent(interval=0.5):.0f} % ({psutil.cpu_count()} Threads), "
              f"RAM {vm.used / 2**30:.1f} von {vm.total / 2**30:.0f} GB ({vm.percent:.0f} %), "
              f"läuft seit {up.days} Tagen {up.seconds // 3600} Stunden"]
-    for g in gpu():
+    for g in (gpu() if own_gpu else []):
         lines.append(f"GPU {g['name']}: {g['util']:.0f} % Last, VRAM {g['vram_used'] / 1024:.1f} von "
                      f"{g['vram_total'] / 1024:.0f} GB, {g['temp']:.0f} Grad")
-    apps = gpu_apps()
+    apps = gpu_apps() if own_gpu else []
     if apps:
         lines.append("VRAM belegt von: " + ", ".join(f"{n} ({m / 1024:.1f} GB)" if m else n for n, m in apps[:6]))
     for part in psutil.disk_partitions(all=False):
+        if part.mountpoint.startswith(("/boot", "/snap", "/run")):
+            continue                              # Linux: boot and EFI partitions say nothing about free space
         try:
             u = psutil.disk_usage(part.mountpoint)
         except OSError:
@@ -120,16 +155,13 @@ def pc_status():
 # ── network ──────────────────────────────────────────────────
 
 def gateway():
-    code, out = _run(["powershell.exe", "-NoProfile", "-Command",
-                      "(Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1).NextHop"])
-    gw = out.strip()
-    return gw if code == 0 and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", gw) else None
+    return hostos.default_gateway()
 
 
 def ping(host, count=3):
     """(lost %, average ms) — None ms if nothing came back."""
-    code, out = _run(["ping", "-n", str(count), "-w", "1500", host], timeout=count * 3 + 5)
-    times = [int(t) for t in re.findall(r"(?:Zeit|time)[=<](\d+)\s*ms", out, re.I)]
+    code, out = _run(hostos.ping_count_args(host, count), timeout=count * 3 + 5)
+    times = hostos.ping_times(out)
     lost = round(100 * (count - len(times)) / count)
     return lost, (sum(times) / len(times) if times else None)
 

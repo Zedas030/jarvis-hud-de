@@ -28,7 +28,11 @@ from urllib.parse import urlparse
 
 import alexa_voice
 import commands
+import jarvis_log
+import soundbar
 import whereabouts
+
+log = jarvis_log.get(__name__)
 
 HA_URL = os.environ.get("HA_URL", "http://homeassistant.local:8123").strip().rstrip("/")
 HA_TOKEN = os.environ.get("HA_TOKEN", "").strip()
@@ -69,7 +73,7 @@ SPEAKERS = _speakers()
 def outputs():
     """Every speaker a device can answer through: the Sonos and the Echos (alexa_voice.py), and — once the
     presence sensors are set up — "Wo ich bin", the speaker of whichever room the user is in."""
-    out = SPEAKERS + alexa_voice.outputs()
+    out = SPEAKERS + alexa_voice.outputs() + soundbar.outputs()    # the soundbar: soundbar.py, no HA entity
     if out and whereabouts.configured():
         out = out + [{"id": AUTO, "label": AUTO_LABEL}]
     return out
@@ -104,6 +108,8 @@ PLAYER_TTL_S = 15
 
 def _available(eid):
     """A Sonos HA lists as unavailable takes the announcement without a sound — check before using it."""
+    if soundbar.is_bar(eid):
+        return soundbar.available()
     if not eid.startswith("media_player."):
         return True                                # an Echo (notify.*) reports its own failures
     at, ok = _PLAYER.get(eid, (0.0, True))
@@ -411,6 +417,8 @@ HUSH_MAX_S = 30          # a HUD that never says "go on" does not keep the speak
 def stop(eid, hold=False):
     """Ends the running announcement (within LIVE_AHEAD_S). hold=True: the user is talking over him —
     further sentences are not played until stop(eid) again."""
+    if soundbar.is_bar(eid):
+        return soundbar.stop(hold)
     with _LOCK:
         live = _LIVE_BY_SPEAKER.pop(eid, None)
         if hold:
@@ -425,14 +433,129 @@ def stop(eid, hold=False):
 
 def speaking(eid):
     """An announcement of Jarvis is still running on this speaker (a live stream not yet closed)."""
+    if soundbar.is_bar(eid):
+        return soundbar.speaking()
     with _LOCK:
         live = _LIVE_BY_SPEAKER.get(eid)
     return live is not None and not live.closed
 
 
 def hushed(eid):
+    if soundbar.is_bar(eid):
+        return soundbar.hushed()
     with _LOCK:
         return _HUSHED.get(eid, 0) > time.time()
+
+
+# ── music back after the answer ───────────────────────────────
+# The Sonos does not always take the announcement as an overlay: then Home Assistant plays Jarvis' stream as a
+# normal title, the music is replaced and gone once he has finished (26.11.2026 13:53: Nutzer asked about the TV
+# in the bedroom, the song HA had just moved to the Sonos ended with the answer, he walked to the living room and
+# no music followed). So before the first sentence on a Sonos that plays music, Jarvis takes sonos.snapshot;
+# once his voice is over and the Sonos is left on his stream (or on nothing), sonos.restore brings track,
+# position and queue back. Music the user paused or changed meanwhile is left as it is.
+#   JARVIS_SONOS_MUSIC_GUARD   1 (default) / 0 = off
+MUSIC_GUARD = os.environ.get("JARVIS_SONOS_MUSIC_GUARD", "1").strip().lower() not in ("0", "false", "no", "off", "aus")
+GUARD_SETTLE_S = 4.0     # this long without Jarvis' voice before the music comes back (a follow-up answer joins)
+GUARD_POLL_S = 0.5
+GUARD_MAX_S = 600        # a guard never waits longer than this
+RESTORE_CHECK_S = 2.0    # after sonos.restore: then check it plays and how loud
+_CLIP = re.compile(r"/sonos/(live/)?[0-9a-f]{32}\.")
+_GUARDS = {}             # entity -> {"until", "since", "volume"}
+
+
+def _player_state(eid):
+    """-> (state, media_content_id, volume_level) of the speaker in HA."""
+    st = json.loads(_ha(f"/api/states/{eid}") or b"{}")
+    a = st.get("attributes") or {}
+    vol = a.get("volume_level")
+    return st.get("state") or "", str(a.get("media_content_id") or ""), (vol if isinstance(vol, (int, float)) else None)
+
+
+def _true_volume(eid, now_vol):
+    """The music volume before Jarvis turned it down (listen_duck while listening, hold() for a HUD)."""
+    try:
+        import listen_duck
+        was = listen_duck._STATE["players"].get(eid)
+        if isinstance(was, (int, float)):
+            return was
+    except Exception:  # noqa: BLE001
+        pass
+    with _LOCK:
+        held = _HELD.get(eid)
+    return held["volume"] if held else now_vol
+
+
+def guard_music(eid, seconds=0.0):
+    """Jarvis is about to speak on eid for about `seconds`: remember its music, bring it back afterwards.
+    Never raises; costs one state read (and a snapshot when music plays)."""
+    if not MUSIC_GUARD or not label(eid) or soundbar.is_bar(eid) or alexa_voice.is_alexa(eid):
+        return False
+    until = time.time() + max(0.0, seconds)
+    with _LOCK:
+        g = _GUARDS.get(eid)
+        if g is not None:
+            g["until"] = max(g["until"], until)
+            return True
+    try:
+        state, cid, vol = _player_state(eid)
+        if state != "playing" or not cid or _CLIP.search(cid) or "/local/jarvis/" in cid:
+            return False                 # nothing playing, or only Jarvis/the birds: nothing to bring back
+        _ha("/api/services/sonos/snapshot", {"entity_id": eid, "with_group": False})
+    except Exception as e:  # noqa: BLE001 — HA away: speak anyway
+        log.debug("%s snapshot: %s", eid, str(e)[:120])
+        return False
+    want = _true_volume(eid, vol)        # takes _LOCK itself
+    with _LOCK:
+        if eid in _GUARDS:
+            return True
+        _GUARDS[eid] = {"until": until, "since": time.time(), "volume": want}
+    threading.Thread(target=_music_back, args=(eid,), daemon=True, name="sonos-music-back").start()
+    return True
+
+
+def _music_back(eid):
+    quiet_since = None
+    while True:
+        time.sleep(GUARD_POLL_S)
+        now = time.time()
+        with _LOCK:
+            g = _GUARDS.get(eid)
+        if g is None:
+            return
+        if now - g["since"] > GUARD_MAX_S:
+            break
+        if speaking(eid) or now < g["until"]:
+            quiet_since = None
+        elif quiet_since is None:
+            quiet_since = now
+        elif now - quiet_since >= GUARD_SETTLE_S:
+            break
+    with _LOCK:
+        g = _GUARDS.pop(eid, None)
+    try:
+        state, cid, _vol = _player_state(eid)
+        if not (_CLIP.search(cid) or (state != "playing" and not cid)):
+            return                       # the overlay worked, or the user chose other music / paused it
+        _ha("/api/services/sonos/restore", {"entity_id": eid, "with_group": False})
+        log.info("%s: Musik nach Jarvis' Antwort zurück (war ersetzt: %s)", eid, state or "?")
+        time.sleep(RESTORE_CHECK_S)
+        state, cid, vol = _player_state(eid)
+        if state == "paused" and not _CLIP.search(cid):
+            _ha("/api/services/media_player/media_play", {"entity_id": eid})
+        try:
+            import listen_duck
+            ducked = eid in listen_duck._STATE["players"]
+            low = (QUIET, listen_duck.DUCK_PLAYER)
+        except Exception:  # noqa: BLE001
+            ducked, low = False, (QUIET,)
+        want = (g or {}).get("volume")
+        # the snapshot was taken while the music was turned down: up again, unless someone still holds it down
+        if not ducked and eid not in _HELD and isinstance(want, (int, float)) and isinstance(vol, (int, float)) \
+                and vol < want - 0.02 and any(abs(vol - q) <= 0.02 for q in low):
+            _ha("/api/services/media_player/volume_set", {"entity_id": eid, "volume_level": want})
+    except Exception as e:  # noqa: BLE001
+        log.warning("%s Musik zurück: %s", eid, str(e)[:120])
 
 
 class Fallback(Exception):
@@ -448,6 +571,12 @@ def say(eid, chunks, mime, text="", quiet=False):
     goes the old way, as one clip."""
     if not label(eid):
         raise ValueError("unknown speaker")
+    if soundbar.is_bar(eid):
+        data = b"".join(c for c in chunks if c)      # the bar takes whole clips, no live stream
+        try:
+            return soundbar.say([data], mime, text, quiet)
+        except Exception as e:  # noqa: BLE001
+            raise Fallback(data, mime) from e
     if mime != "audio/mpeg":
         data = b"".join(chunks)
         try:
@@ -474,6 +603,7 @@ def say(eid, chunks, mime, text="", quiet=False):
         got += chunk
         live.feed(chunk, first)
         if first and fresh:
+            guard_music(eid)             # the live stream keeps speaking() true while it runs
             try:
                 _ha("/api/services/media_player/play_media", {
                     "entity_id": eid, "media_content_id": f"{start()}/sonos/live/{live.token}.mp3",
@@ -504,8 +634,8 @@ _HELD = {}               # entity -> {"volume": before, "timer": Timer}
 
 
 def hold(eid):
-    if not label(eid):
-        return
+    if not label(eid) or soundbar.is_bar(eid):
+        return                   # the bar's TV/music sound is muted by listen_duck, Spotify by its own hold
     with _LOCK:
         if eid in _HELD:
             _HELD[eid]["timer"].cancel()
@@ -528,6 +658,8 @@ def _release_later(eid):
 
 
 def release(eid):
+    if soundbar.is_bar(eid):
+        return
     with _LOCK:
         held = _HELD.pop(eid, None)
     if not held:
@@ -566,8 +698,12 @@ def play(eid, data, mime, text="", quiet=False):
     the caller then lets the device speak itself."""
     if not label(eid):
         raise ValueError("unknown speaker")
+    if soundbar.is_bar(eid):
+        return soundbar.play(data, mime, text, quiet)
     url = start() + "/sonos/" + _keep(data, mime)
+    secs = round(duration(data, mime, text) + LEAD_S, 1)
+    guard_music(eid, secs)
     _ha("/api/services/media_player/play_media", {
         "entity_id": eid, "media_content_id": url, "media_content_type": "music",
         "announce": True, "extra": {"volume": _percent(voice_volume(quiet))}})
-    return round(duration(data, mime, text) + LEAD_S, 1)
+    return secs

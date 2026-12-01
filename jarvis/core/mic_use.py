@@ -35,6 +35,13 @@ def _children(winreg, key):
 
 
 def in_use():
+    import pc_link
+    if pc_link.REMOTE or pc_link.OFF:
+        return list(pc_link.state("mic_use", []) or [])    # the microphone that matters is the PC's
+    return _in_use()
+
+
+def _in_use():
     if sys.platform != "win32":
         return []
     import winreg

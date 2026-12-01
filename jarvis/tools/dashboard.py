@@ -382,7 +382,10 @@ def _usage():
 
 def _resources():
     import resources
-    st = resources.status()
+    try:
+        st = resources.status()
+    except Exception as e:  # noqa: BLE001 — pc_link.Failed while the PC goes to sleep: the tile, not the page
+        return {"ok": False, "text": f"PC antwortet nicht ({str(e)[:60]})", "shed": []}
     return {"ok": st["ok"], "text": st["text"], "shed": st.get("shed", [])}
 
 

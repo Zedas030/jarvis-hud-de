@@ -113,6 +113,7 @@ def _api(method, path, retry=True, body=None):
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
             raw = r.read()
+            _music_moved(method, path, r.status)
             try:
                 return r.status, (json.loads(raw) if raw.strip() else None)
             except ValueError:            # pause/play answer 200 with a bare text body, not JSON
@@ -128,24 +129,77 @@ def _ok(code):
     return code in (200, 202, 204)
 
 
+PLAY_TRIES = 3          # a sleeping Connect device answers the first play with 404 and wakes up (26.11.2026)
+PLAY_WAKE_S = 1.5
+
+
 def play_context(uri, device=None):
-    """Start a playlist/album/artist (spotify:playlist:…) on the active device. True when Spotify took it."""
+    """Start a playlist/album/artist (spotify:playlist:…) on `device` (else the active one). True when Spotify
+    took it. The soundbar stays in the device list while it sleeps, and Spotify answers the first play there with
+    404 "device not found": then hand the session to it without playing, wait a moment and ask again. Before
+    26.11.2026 one 404 was final, so "Musik an" said "Spotify hat die Lieblingssongs nicht gestartet"."""
     if not configured() or not str(uri or "").startswith("spotify:"):
         return False
-    with _LOCK:
-        if not _ACCESS["token"] or time.time() > _ACCESS["until"]:
-            _refresh()
-        token = _ACCESS["token"]
-    req = urllib.request.Request(API + "/me/player/play" + _device_q(device), method="PUT",
-                                 data=json.dumps({"context_uri": uri}).encode(),
-                                 headers={"Authorization": f"Bearer {token}", "content-type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-            return _ok(r.status)
-    except urllib.error.HTTPError as e:
-        STATUS["error"] = f"play_context {e.code}"
+        if device:
+            _bar_ready(device)
+        for attempt in range(PLAY_TRIES):
+            code, _ = _api("PUT", "/me/player/play" + _device_q(device), body={"context_uri": uri})
+            if _ok(code):
+                if attempt:
+                    _log(f"Start klappte im {attempt + 1}. Versuch")
+                return True
+            STATUS["error"] = f"play_context {code}"
+            if code not in (404, 502, 503) or attempt == PLAY_TRIES - 1:
+                break
+            if device and attempt == 0 and code == 404 and _soundbar_wifi(device):
+                continue                                  # the bar is on its Wi-Fi source now: ask again at once
+            if device:
+                _api("PUT", "/me/player", body={"device_ids": [device], "play": False})   # wakes the device
+            time.sleep(PLAY_WAKE_S)
+        _log(f"Start abgelehnt: HTTP {code}")
         return False
-    except OSError:
+    except (OSError, RuntimeError):
+        return False
+
+
+def _music_moved(method, path, status):
+    """Music started, moved or got louder: the living-room soundbar must never play it above its music limit
+    (Nutzer, 26.11.2026: "nie über 9" — Spotify brings its own volume along and the flat booms). soundbar.py
+    watches the bar for a few seconds; it does nothing while the bar is not on its Wi-Fi source or Jarvis speaks."""
+    if method != "PUT" or not path.startswith("/me/player") or path.startswith("/me/player/pause") or status not in (200, 202, 204):
+        return
+    try:
+        import soundbar
+        soundbar.guard_music()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _bar_ready(device=None, name=""):
+    """`device` (an id) or `name` is the living-room soundbar: let soundbar.py make it ready first (Wi-Fi source, a
+    free player, at most its music volume). Never raises."""
+    try:
+        import soundbar
+        if not soundbar.configured():
+            return False
+        if not name and device:
+            name = next((d.get("name") for d in devices() if d.get("id") == device), "")
+        return soundbar.is_spotify_name(name) and soundbar.ready_for_spotify()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _soundbar_wifi(device):
+    """The living-room soundbar keeps its Connect device in the list while it sits on Bluetooth or the TV, and
+    there it answers play with 404; soundbar.py switches it to its Wi-Fi source. -> True when it did."""
+    try:
+        import soundbar
+        if not soundbar.configured():
+            return False
+        name = next((d.get("name") for d in devices() if d.get("id") == device), "")
+        return soundbar.is_spotify_name(name) and soundbar.wake_for_spotify()
+    except Exception:  # noqa: BLE001
         return False
 
 
@@ -231,6 +285,36 @@ def playing():
 def _set_volume(pct, device):
     q = f"?volume_percent={int(pct)}" + ("&device_id=" + urllib.parse.quote(device) if device else "")
     return _ok(_api("PUT", "/me/player/volume" + q)[0])
+
+
+VOLUME_STEP = int(os.environ.get("JARVIS_SPOTIFY_VOLUME_STEP", "10") or 10)
+
+
+def step_volume(up):
+    """"Musik lauter/leiser" on the device that plays (the soundbar): one step. Before 25.11.2026 that pressed
+    the PC's volume keys, which never reach the soundbar (and on the server need the PC to be on).
+    Turned down by the wake word: the step counts from the volume it had before, and it is not undone later.
+    -> new volume, or None when nothing plays or Spotify cannot set it there."""
+    if not configured():
+        return None
+    try:
+        with _LOCK:
+            held_device, held_vol = _HELD["device"], _HELD["volume"]
+            on, device, vol = _player()
+            if held_vol is not None and (device == held_device or not held_device):
+                base = held_vol
+            elif on and vol is not None:
+                base = vol
+            else:
+                return None
+            new = max(0, min(100, int(base) + (VOLUME_STEP if up else -VOLUME_STEP)))
+            if not _set_volume(new, device):
+                return None
+            forget()                                   # his volume now: nothing to put back afterwards
+            return new
+    except Exception as e:  # noqa: BLE001 — the media keys take over
+        STATUS["error"] = str(e)[:160]
+        return None
 
 
 def quiet_target(vol):
@@ -458,6 +542,71 @@ def pause_active():
     return True if not on else _ok(_api("PUT", "/me/player/pause" + _device_q(device))[0])
 
 
+def playback():
+    """What plays right now, enough to start it again exactly there: {device_id, device_name, playing, context,
+    track, position_ms}; None when nothing is active or Spotify cannot be asked."""
+    code, state = _api("GET", "/me/player")
+    if code != 200 or not state:
+        return None
+    dev = state.get("device") or {}
+    return {"device_id": dev.get("id"), "device_name": dev.get("name") or "", "playing": bool(state.get("is_playing")),
+            "context": ((state.get("context") or {}).get("uri") or ""),
+            "track": ((state.get("item") or {}).get("uri") or ""), "position_ms": int(state.get("progress_ms") or 0)}
+
+
+def reload(state, device=None):
+    """Start `state` (from playback()) again on `device` as a fresh load — the playlist at the same song and second.
+    The soundbar ignores a plain "play"/transfer to itself once its own player has taken over (Jarvis spoke on it,
+    26.11.2026): Spotify then reported "läuft" and nothing was heard until he switched the device away and back in
+    the app — which is such a load. True when Spotify took it."""
+    if not state or not (state.get("track") or state.get("context")):
+        return False
+    device = device or state.get("device_id")
+    _bar_ready(device, state.get("device_name", "") if device == state.get("device_id") else "")
+    body = {"position_ms": max(0, int(state.get("position_ms") or 0))}
+    if state.get("context") and state.get("track"):
+        body.update(context_uri=state["context"], offset={"uri": state["track"]})
+    elif state.get("track"):
+        body["uris"] = [state["track"]]
+    else:
+        body = {"context_uri": state["context"]}
+    code, _ = _api("PUT", "/me/player/play" + _device_q(device), body=body)
+    if not _ok(code) and body.get("offset") and code in (404, 502, 503):
+        # the bar right after Bluetooth and back: ask again before giving up the list (27.11.2026)
+        time.sleep(PLAY_WAKE_S)
+        code, _ = _api("PUT", "/me/player/play" + _device_q(device), body=body)
+    if not _ok(code) and body.get("offset"):
+        # the song alone is the last resort: Spotify stops after it (27.11.2026 "macht immer nur genau einen Song an")
+        code, _ = _api("PUT", "/me/player/play" + _device_q(device),
+                       body={"uris": [state["track"]], "position_ms": body["position_ms"]})
+        _log(f"Neu geladen, nur der Titel ohne Playlist ({'ok' if _ok(code) else f'HTTP {code}'})")
+        return _ok(code)
+    _log(f"Neu geladen ({'ok' if _ok(code) else f'HTTP {code}'})")
+    return _ok(code)
+
+
+def play_in_context(context, track, position_ms=0, device=None):
+    """`track` at `position_ms` inside `context` (a playlist, album or the liked songs as spotify:user:<id>:collection):
+    the same song at the same second, and Spotify plays on through the list afterwards. Home Assistant can only
+    start a single track (it brings the music back from the bedroom Sonos that way), and Spotify stops after it.
+    Measured 27.11.2026: the liked songs take the song as offset. -> True when Spotify took it."""
+    if not configured() or not str(context or "").startswith("spotify:") or not str(track or "").startswith("spotify:track:"):
+        return False
+    body = {"context_uri": context, "offset": {"uri": track}, "position_ms": max(0, int(position_ms or 0))}
+    try:
+        code, _ = _api("PUT", "/me/player/play" + _device_q(device), body=body)
+    except (OSError, RuntimeError):
+        return False
+    _log(f"Titel in der Playlist fortgesetzt ({'ok' if _ok(code) else f'HTTP {code}'})")
+    return _ok(code)
+
+
+def play_liked_at(track, position_ms=0, device=None):
+    """The liked songs from `track` on: "Musik an" while Spotify plays one song without a list. -> True when taken."""
+    uid = user_id()
+    return bool(uid) and play_in_context(f"spotify:user:{uid}:collection", track, position_ms, device)
+
+
 def transfer(name, track="", position_ms=0):
     """Move the playback to the device called `name` and play there: "die Musik vom Schlafzimmer ins Wohnzimmer".
     (True, device name) or (False, reason in German). Spotify only knows devices that are online and
@@ -477,9 +626,13 @@ def transfer(name, track="", position_ms=0):
             if not dev:
                 known = ", ".join(sorted(d.get("name", "") for d in devs if d.get("name")))
                 return False, f"Spotify kennt kein Gerät „{name}“. Gerade erreichbar: {known or 'keins'}."
+            now = None if track else playback()
+            _bar_ready(dev["id"], dev.get("name", ""))
             if track:
                 code, _ = _api("PUT", "/me/player/play" + _device_q(dev["id"]),
                                body={"uris": [track], "position_ms": max(0, int(position_ms or 0))})
+            elif now and now.get("device_id") == dev["id"] and reload(now, dev["id"]):
+                code = 204                            # already "there": a transfer to itself is ignored, a load is not
             else:
                 code, _ = _api("PUT", "/me/player", body={"device_ids": [dev["id"]], "play": True})
             if not _ok(code):
