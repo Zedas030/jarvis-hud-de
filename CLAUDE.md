@@ -1,6 +1,6 @@
 # CLAUDE.md — working on JARVIS
 
-JARVIS is a German-speaking voice assistant for one person on Windows 11. The brain is the
+JARVIS is a German-speaking voice assistant for one person, on a Linux server (Windows PC optional). The brain is the
 Claude Code CLI on a subscription; a local intent router answers simple commands with 0 tokens.
 Read `ARCHITECTURE.md` for the module map and `SECURITY.md` before touching tools or permissions.
 

@@ -11,7 +11,7 @@ from unittest import mock
 
 import listen_duck
 
-PE = "assist_satellite.wohnzimmer_home_assistant_voice_09fdba_assist_satellit"
+PE = "assist_satellite.wohnzimmer_home_assistant_voice_a1b2c4_assist_satellit"
 BED = "assist_satellite.respeaker_schlafzimmer_assist_satellit"
 SONOS = "media_player.bedroom"
 FIRE = "192.0.2.66:5555"
@@ -142,7 +142,7 @@ class ListenDuck(unittest.TestCase):
         self.assertNotIn("SetMute", self.f.bar_calls)
 
     def test_only_living_room_satellites(self):
-        self.assertEqual(listen_duck.start("assist_satellite.esp32_s3_box_3_a8af8c_assist_satellit"), [])
+        self.assertEqual(listen_duck.start("assist_satellite.esp32_s3_box_3_a1b2c5_assist_satellit"), [])
         self.assertEqual(self.f.vol[1][1], 0.8)
 
     def test_a_satellite_without_the_room_in_its_id_counts_by_its_area(self):

@@ -190,7 +190,7 @@ TOOLS += [
         "name": "mail_mark_read",
         "description": ("Mark unread inbox mails as read (only the read flag, nothing is moved or deleted). "
                         "`search`: substring of sender or subject (as mail_inbox showed it); several senders at once "
-                        "separated by | in ONE call (\"BestSecret|Check24|Iberia\"), never one call per sender — every "
+                        "separated by | in ONE call (\"Beispielshop|Beispielbank|Newsletter\"), never one call per sender — every "
                         "call logs into each mailbox again. Or `all`=true for every "
                         "unread mail. With `all` and more than 15 mails nothing is marked at first: the tool returns "
                         "the list, you tell the user which ones look important, and only after his go call again "
@@ -1552,6 +1552,7 @@ def _keys_off(action):
     # the room speakers and Spotify were asked first: with the PC off as well, nothing is playing
     if action.startswith("volume"):
         return "Gerade läuft keine Musik, die ich lauter oder leiser machen könnte, Sir."
+    import pc
     return pc.PC_OFF + " Die Medientasten gehören zu ihm."
 
 

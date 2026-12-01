@@ -32,7 +32,7 @@ def main():
             print(f"  W {h['score']:6.2f}  {h['title'][:40]:40}  {h['snippet'][:90]}")
         for h in memory_vec.search(q, a.n, min_score=0):
             print(f"  B {h['score']:6.3f}  {h['title'][:40]:40}  {' '.join(h['text'].split())[:90]}")
-        print("  → recall:", memory_vec.recall(q)[:200].replace("\n", " | ") or "—")
+        print("  → memory_search:", memory_index.describe(q)[:200].replace("\n", " | ") or "—")
 
 
 if __name__ == "__main__":

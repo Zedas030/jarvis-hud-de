@@ -25,6 +25,7 @@ models/
 logs/
 vault/Papierkorb/
 vault/Daten/
+vault/Tagesrueckblicke/
 hoerprobe_*.wav
 .env.*
 !.env.example
@@ -35,6 +36,8 @@ config/proactive.yaml
 config/routines.json
 config/learned.json
 config/heard.json
+config/voice_profile.json
+config/energy_coach.json
 config/aussprache.json
 config/apps.json
 config/devices.json

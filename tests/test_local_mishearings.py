@@ -117,7 +117,7 @@ class Devices(unittest.TestCase):
     def test_satellite_lights_are_no_room_lights(self):
         states = [{"entity_id": "light.home_assistant_voice_a1b2c3_led_ring", "state": "off",
                    "attributes": {"friendly_name": "Home Assistant Voice LED Ring"}},
-                  {"entity_id": "light.esp32_s3_box_3_a8af8c_screen", "state": "on", "attributes": {"friendly_name": "Screen"}},
+                  {"entity_id": "light.esp32_s3_box_3_a1b2c5_screen", "state": "on", "attributes": {"friendly_name": "Screen"}},
                   {"entity_id": "light.schlafzimmer_hue", "state": "off", "attributes": {"friendly_name": "Hue Schlafzimmer"}}]
         self.addCleanup(router._DEV.update, dict(router._DEV))
         with unittest.mock.patch("briefing._ha_states", return_value=states), \
