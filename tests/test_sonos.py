@@ -118,6 +118,14 @@ class Play(unittest.TestCase):
             with mock.patch.object(sonos, "LATE_VOLUME", 0):
                 self.assertEqual(sonos.voice_volume(now=late), 0.63)                  # 0 = off
 
+    def test_volume_scale_per_speaker(self):
+        """03.12.2026: the living-room Sonos speaks at a fraction of the shared voice volume."""
+        self.assertEqual(sonos._scales("media_player.wz=0.3, media_player.sz=x, bad"), {"media_player.wz": 0.3})
+        with mock.patch.object(sonos, "SCALES", {"media_player.wz": 0.5}), \
+                mock.patch.object(sonos, "voice_volume", return_value=0.6):
+            self.assertAlmostEqual(sonos.speaker_volume("media_player.wz"), 0.3)
+            self.assertAlmostEqual(sonos.speaker_volume("media_player.sz"), 0.6)
+
     def test_volume_as_percent(self):
         self.assertEqual((sonos._percent(0.35), sonos._percent(40), sonos._percent(0.0), sonos._percent(3)),
                          (35, 40, 1, 3))

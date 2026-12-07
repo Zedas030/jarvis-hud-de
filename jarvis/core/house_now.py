@@ -30,7 +30,7 @@ _NOT_A_DEVICE = re.compile(
     r"_zone_|_uberblenden|_loudness|_tv_autoplay|_gruppierung|_display|sonos_alarm|_bitte_nicht_storen|"
     r"aufenthaltserkennung|respeaker|esp32|home_assistant_voice|_snooze|_alarm_on|_mic_mute|_mute$|_sound|"
     r"_kamera|_screen|wi_fi|this_device|spotify_|x1c_", re.I)
-_KEEPS_ALIVE = re.compile(r"router|\bpc\b|pc_|raspi|\bpi\b|kühlschrank|kuhlschrank|smart.?hub|\bnas\b|fritz", re.I)
+_KEEPS_ALIVE = re.compile(r"router|\bpc\b|pc_|raspi|\bpi\b|kühlschrank|kuhlschrank|smart.?hub|\bnas\b|fritz|noah", re.I)   # noah: solar inverter socket (02.12.2026)
 # sensors without a room that still name one (the climate sensor of a room)
 _PRINTER = re.compile(r"x1c_|druck|ams_|_duse|bat\d|noah|fritz|cpu|wechselrichter|0pvp", re.I)
 _OFF = {"off": "aus", "on": "an", "idle": "bereit", "paused": "pausiert", "playing": "spielt", "heat": "heizt",

@@ -34,7 +34,7 @@ import privacy
 import proposals
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]      # the repository (this file: jarvis/<group>/)
-USAGE_LOG = ROOT / "logs" / "usage.jsonl"
+USAGE_LOG = pathlib.Path(os.environ.get("JARVIS_USAGE_LOG", ROOT / "logs" / "usage.jsonl"))
 DAYS = [int(x) for x in os.environ.get("JARVIS_SUGGEST_DAYS", "1,4").split(",") if x.strip().isdigit()]
 AT = os.environ.get("JARVIS_SUGGEST_TIME", "18:30").strip()
 ENABLED = os.environ.get("JARVIS_SUGGEST", "1").strip() not in ("0", "false", "no", "off")

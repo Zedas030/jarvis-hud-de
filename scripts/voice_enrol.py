@@ -4,9 +4,11 @@ Teach Jarvis des Nutzers voice and look at how the satellites' clips score again
     .venv/bin/python scripts/voice_enrol.py score                 # every kept clip (logs/hear_clips): score, text
     .venv/bin/python scripts/voice_enrol.py seed --since "2026-11-26 13:00" --skip 13:52:57,19:28:27
     .venv/bin/python scripts/voice_enrol.py seed <clip.wav> ...    # only these clips
+    .venv/bin/python scripts/voice_enrol.py seed --add --only 20:11:52,20:12:05   # add to the seeds, keep the old ones
     .venv/bin/python scripts/voice_enrol.py info
 
-`seed` replaces the profile's seeds with the clips given (default: every kept clip since --since, minus the times
+`seed` replaces the profile's seeds with the clips given (`--add` keeps the old seeds: the clips they came from are
+deleted after 48 h, so a new satellite or room is added this way) (default: every kept clip since --since, minus the times
 in --skip — leave out anything the TV said). Use only clips that are certainly him; the learned part keeps
 growing from very sure matches by itself. The profile holds numbers only, never audio:
 config/voice_profile.json (JARVIS_VOICE_PROFILE). Run it on the server, where the clips and the profile live.
@@ -60,9 +62,11 @@ def seed(args):
         files = [pathlib.Path(c) for c in args.clips]
     else:
         skip = {s.strip() for s in (args.skip or "").split(",") if s.strip()}
+        only = {s.strip() for s in (args.only or "").split(",") if s.strip()}
         files = [hear_clips.DIR / r["file"] for r in _rows()
-                 if r["at"] >= (args.since or "") and r["at"][11:] not in skip and r.get("text")]
-    n = voice_match.enrol([_pcm(f) for f in files])
+                 if r["at"] >= (args.since or "") and r["at"][11:] not in skip and r.get("text")
+                 and (not only or r["at"][11:] in only or r["at"] in only)]
+    n = voice_match.enrol([_pcm(f) for f in files], replace=not args.add)
     print(f"Stimmprofil: {n} von {len(files)} Aufnahmen übernommen → {voice_match.PROFILE}")
     return 0 if n else 1
 
@@ -81,6 +85,8 @@ def main():
     s.add_argument("clips", nargs="*")
     s.add_argument("--since", default="")
     s.add_argument("--skip", default="", help="Uhrzeiten HH:MM:SS, durch Komma getrennt")
+    s.add_argument("--only", default="", help="nur diese Uhrzeiten (HH:MM:SS oder 'YYYY-MM-DD HH:MM:SS'), Komma")
+    s.add_argument("--add", action="store_true", help="zu den bisherigen Stimmproben dazu, statt sie zu ersetzen")
     args = ap.parse_args()
     return {"score": score, "seed": seed, "info": info}[args.cmd](args)
 

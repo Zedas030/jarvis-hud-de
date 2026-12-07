@@ -27,7 +27,7 @@ log = jarvis_log.get(__name__)
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]      # the repository (this file: jarvis/<group>/)
 MODEL = os.environ.get("JARVIS_BACKGROUND_MODEL", "haiku").strip()
-USAGE_LOG = ROOT / "logs" / "usage.jsonl"
+USAGE_LOG = pathlib.Path(os.environ.get("JARVIS_USAGE_LOG", ROOT / "logs" / "usage.jsonl"))
 TIMEOUT = int(os.environ.get("JARVIS_BACKGROUND_TIMEOUT", "180"))
 _ONE_AT_A_TIME = threading.Lock()
 

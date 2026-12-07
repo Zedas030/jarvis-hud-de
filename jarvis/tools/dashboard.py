@@ -297,8 +297,36 @@ def _mail():
     return dict(unread=sum(n for n, _ in results), latest=newest[:4], inbox=newest[:MAIL_LIST], at=time.strftime("%H:%M"),
                 accounts=len(results) + len(errors), errors=errors)
 
+_NAS_SLEEP = {"at": 0.0, "value": None}
+
+
+def nas_asleep():
+    """Status from nas-power on the Pi (since 2026-12-03 the NAS is off unless backups need it).
+    -> the status dict when the NAS is asleep on purpose and the Pi checked it lately, else None."""
+    import json
+    import urllib.request
+    if time.time() - _NAS_SLEEP["at"] < 60:
+        return _NAS_SLEEP["value"]
+    url = os.environ.get("JARVIS_NAS_POWER_URL", "").strip() or \
+        f"http://{os.environ.get('JARVIS_PI_HOST', '').strip() or '10.0.0.110'}:8092/data/nas-power.json"
+    value = None
+    try:
+        with urllib.request.urlopen(url, timeout=4) as r:
+            d = json.loads(r.read() or b"{}")
+        fresh = time.time() - time.mktime(time.strptime(d.get("geprueft", ""), "%Y-%m-%d %H:%M:%S")) < 20 * 60
+        if d.get("zustand") == "schlaeft" and d.get("gesund") and fresh:
+            value = d
+    except Exception:  # noqa: BLE001
+        value = None
+    _NAS_SLEEP.update(at=time.time(), value=value)
+    return value
+
+
 def _nas():
     import jarvis_mcp as j
+    if nas_asleep():
+        return dict(asleep=True, ok=True, temp=None, used_pct=None,
+                    info="schläft planmäßig, wird für Sicherungen per Wake-on-LAN geweckt")
     if not (j.SYNO_USER and j.SYNO_PASSWORD):
         return {"error": "nicht verbunden"}
     sid = j._syno({"api": "SYNO.API.Auth", "version": 6, "method": "login", "account": j.SYNO_USER,

@@ -355,7 +355,8 @@ class RoomViaHomeAssistant(unittest.TestCase):
     def test_unlisted_sonos_gets_the_playlist_from_home_assistant(self):
         text = self.music({"action": "transfer", "room": "Schlafzimmer"})
         self.assertIn("im Schlafzimmer", text)
-        self.assertEqual(self.ha, [("/api/services/media_player/play_media",
+        services = [c for c in self.ha if c[0].startswith("/api/services/")]     # state reads: no Sonos plays here
+        self.assertEqual(services, [("/api/services/media_player/play_media",
                                     {"entity_id": "media_player.sz", "media_content_type": "music",
                                      "media_content_id": "spotify:playlist:37i9", "enqueue": "replace"})])
         self.assertIn(("PUT", "/me/player/pause", None), self.calls)      # not playing twice

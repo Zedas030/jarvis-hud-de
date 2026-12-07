@@ -254,8 +254,9 @@ def docker_rows(containers, digest=None):
 
 # ── Synology ─────────────────────────────────────────────────
 def _nas_session():
+    import dashboard
     import jarvis_mcp as j
-    if not (j.SYNO_USER and j.SYNO_PASSWORD):
+    if not (j.SYNO_USER and j.SYNO_PASSWORD) or dashboard.nas_asleep():
         return None, None
     sid = j._syno({"api": "SYNO.API.Auth", "version": 6, "method": "login", "account": j.SYNO_USER,
                    "passwd": j.SYNO_PASSWORD, "session": "jarvis", "format": "sid"})["sid"]
@@ -350,7 +351,8 @@ def check():
     try:
         j, sid = _nas_session()
         if j is None:
-            notes.append("NAS nicht verbunden")
+            import dashboard
+            notes.append("NAS schläft (planmäßig, nas-power)" if dashboard.nas_asleep() else "NAS nicht verbunden")
         else:
             try:
                 dsm = (j._syno({"api": "SYNO.Core.Upgrade.Server", "version": 2, "method": "check",

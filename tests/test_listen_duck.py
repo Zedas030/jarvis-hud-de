@@ -74,6 +74,7 @@ class ListenDuck(unittest.TestCase):
         self.p = [mock.patch.object(listen_duck, "_pc_sessions", self.f.sessions),
                   mock.patch.object(listen_duck, "_bar", self.f.soundbar),
                   mock.patch.object(listen_duck, "SOUNDBAR", "192.0.2.10"),
+                  mock.patch.object(listen_duck, "BAR_ROOMS", ["wohnzimmer"]),
                   mock.patch.object(listen_duck, "_player", self.f.player),
                   mock.patch.object(listen_duck, "_player_set", self.f.player_set),
                   mock.patch.object(listen_duck, "_held_elsewhere", lambda eid: eid in self.held),
@@ -192,6 +193,20 @@ class ListenDuck(unittest.TestCase):
         self.talking[0] = False
         settle()
         self.assertEqual(self.f.players[SONOS][1], 0.42)
+
+    def test_soundbar_in_the_bedroom_mutes_for_the_bedroom_satellite_only(self):
+        # 03.12.2026 the bar moved to the bedroom TV; the PC stays in the living room
+        with mock.patch.object(listen_duck, "BAR_ROOMS", ["schlafzimmer"]):
+            self.assertEqual(listen_duck.start(PE), ["PC x2"])
+            listen_duck.end(PE)
+            settle()
+            self.assertEqual(self.f.bar_calls, [])
+            self.assertEqual(listen_duck.start(BED), ["Soundbar stumm", SONOS])
+            self.assertEqual(self.f.bar["mute"], "on")
+            self.assertEqual(self.f.vol[1][1], 0.8, "the PC is not in the bedroom")
+            listen_duck.end(BED)
+            settle()
+            self.assertEqual(self.f.bar["mute"], "off")
 
     def test_living_room_satellite_leaves_the_bedroom_speaker(self):
         listen_duck.start(PE)

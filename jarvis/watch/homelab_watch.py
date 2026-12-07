@@ -372,7 +372,8 @@ def check_backup():
     if not (j.SYNO_URL and j.SYNO_USER and j.SYNO_PASSWORD):
         return []
     today = time.strftime("%Y-%m-%d")
-    if _BACKUP["day"] != today and time.localtime().tm_hour >= 9:
+    import dashboard
+    if _BACKUP["day"] != today and time.localtime().tm_hour >= 9 and not dashboard.nas_asleep():
         text = infra.backup_status()
         _BACKUP.update(day=today, finding=dict(
             key="backup", ok=not infra.backup_failed(text), severity="warn",

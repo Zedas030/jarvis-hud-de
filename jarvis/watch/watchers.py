@@ -87,6 +87,46 @@ def appliance_done(data):
     return None
 
 
+# Haus-Extras (02.12.2026): event `jarvis_ansage` {art} from HA automations. Like appliance_done the event cannot
+# make Jarvis say just anything: it only names one of these kinds, the text comes from the fixed entity here.
+ANNOUNCEMENTS = {   # art -> (entity, attribute or None for the state, longest text)
+    "advent": ("sensor.adventskalender", "text", 600),          # Adventskalender, mornings 1.-24.12.
+    "wrapped": ("sensor.smart_home_wrapped", "text", 3000),     # Smart-Home Wrapped, New Year's Eve 19:00
+    "solar": ("sensor.pv_morgenansage", None, 400),              # PV forecast sentence
+}
+
+
+def _ha_text(entity_id, attr=None):
+    """State or attribute of one entity: live view first, REST as fallback. '' if unknown."""
+    st = None
+    try:
+        import ha_events
+        st = next((s for s in (ha_events.states() or []) if s.get("entity_id") == entity_id), None)
+    except Exception:  # noqa: BLE001
+        st = None
+    if st is None:
+        try:
+            import jarvis_mcp
+            st = jarvis_mcp._ha(f"/api/states/{entity_id}")
+        except Exception:  # noqa: BLE001 — HA away: nothing to say
+            return ""
+    val = ((st or {}).get("attributes") or {}).get(attr) if attr else (st or {}).get("state")
+    val = str(val or "").strip()
+    return "" if val.lower() in ("unknown", "unavailable", "none") else val
+
+
+def announcement(data):
+    """HA asks Jarvis to read out one of the ANNOUNCEMENTS (event `jarvis_ansage`)."""
+    art = str((data or {}).get("art") or "").strip().casefold()
+    if art not in ANNOUNCEMENTS:
+        return None
+    eid, attr, longest = ANNOUNCEMENTS[art]
+    text = _ha_text(eid, attr)
+    if not text:
+        return None
+    return events.publish("say", text[:longest], kind="announcement", key=f"ansage:{art}:{dt.date.today().isoformat()}")
+
+
 def appliances(states, now=None):
     """A machine counts as running above on_w for run_min minutes, and as done
     below off_w for off_min minutes after that (the drum pauses mid-cycle).

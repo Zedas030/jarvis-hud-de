@@ -253,6 +253,17 @@ def play_artist(query, device=None):
     return name if play_context(uri, device) else ""
 
 
+def artist_tracks(query):
+    """(name, [spotify:track:…]) — the artist's top tracks, for a Sonos: Spotify never lists a Sonos as a Connect
+    device, so it gets the songs as its own queue through Home Assistant (03.12.2026). Needs no extra scope."""
+    uri, name = find_artist(query)
+    if not uri:
+        return "", []
+    code, data = _api("GET", f"/artists/{uri.rsplit(':', 1)[-1]}/top-tracks?market=from_token")
+    tracks = [t["uri"] for t in ((data or {}).get("tracks") or []) if str(t.get("uri") or "").startswith("spotify:track:")] if code == 200 else []
+    return name, tracks
+
+
 def _device_q(device):
     return "?device_id=" + urllib.parse.quote(device) if device else ""
 

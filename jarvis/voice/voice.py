@@ -508,12 +508,16 @@ def _whisper_pcm(pcm16, beam, vad, prompt, drop_ghosts=False):
 
 # ── Whisper in the cloud, between the PC's graphics card and this machine's CPU ──
 # A server without a GPU only runs the small model in time, and that hears noticeably worse. With
-# WHISPER_CLOUD_FALLBACK=groq a finished sentence goes to Groq's large-v3-turbo instead while the PC is
+# WHISPER_CLOUD_FALLBACK=groq a finished sentence goes to Groq's Whisper large-v3 instead while the PC is
 # off. Off by default: the recording leaves the house (data_flows.py, row groq_stt). No answer within
 # WHISPER_CLOUD_TIMEOUT, no key, no internet: this machine's own model takes the same clip.
 CLOUD_STT = os.environ.get("WHISPER_CLOUD_FALLBACK", "").strip().lower()
 CLOUD_STT_TIMEOUT = float(os.environ.get("WHISPER_CLOUD_TIMEOUT", "5") or 5)
-GROQ_STT_MODEL = os.environ.get("WHISPER_GROQ_MODEL", "whisper-large-v3-turbo").strip()
+# large-v3, not the turbo: replayed 05.12.2026 on 40 of his satellite clips (bedroom, mumbled short commands)
+# turbo wrote "Lest an", "Musik, va?", "Wohnzimmer, Hetzel, Hetzel", "Stand timer for 30 Minuten" where
+# large-v3 heard "Licht an", "Musik an", "Wohnzimmer Heizung aus", "Stell den Timer für 30 Minuten" — about
+# 50 ms slower (250–350 ms). Its one weakness, reciting the prompt on noise, is caught by _prompt_echo.
+GROQ_STT_MODEL = os.environ.get("WHISPER_GROQ_MODEL", "whisper-large-v3").strip()
 GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 _CLOUD_STT = {"down_until": 0.0, "last": ""}     # after a failure the cloud is skipped for a minute
 # What Groq is primed with. The local model gets the vocabulary as a comma list plus hotwords and cuts
@@ -537,6 +541,22 @@ def _cloud_prompt(vocabulary):
 
 
 CLOUD_VAD_THRESHOLD = float(os.environ.get("WHISPER_CLOUD_VAD_THRESHOLD", "0.3") or 0.3)
+
+
+def _phrases(text):
+    return [p for p in (re.sub(r"[^\wäöüß ]", "", x.strip().lower()).strip() for x in re.split(r"[,.;!?]", text or "")) if p]
+
+
+def _prompt_echo(text, prompt):
+    """Whisper reciting its prompt instead of hearing: large-v3 answered pure room noise with the tail of house
+    names ("Wohnzimmer, Gaming, Groove, Groove, Bad-LED, Badlicht, Wohnzimmerlicht.", 05.12.2026). Three or more
+    names that are word for word items of the prompt's name tail and at least half of what came back, or four
+    pieces of its command sentence ("Licht an, Musik aus, TV an" stays a real request): nothing was said."""
+    said = _phrases(text)
+    sentence = set(_phrases(CLOUD_STT_PROMPT))
+    names = set(_phrases(prompt)) - sentence
+    hits = sum(1 for p in said if p in names)
+    return (hits >= 3 and hits >= 0.5 * len(said)) or sum(1 for p in said if p in sentence) >= 4
 
 
 def _speech_only(pcm16):
@@ -633,7 +653,11 @@ def whisper_run(pcm16, beam, vad, prompt, drop_ghosts=False):
             if not speech:
                 _CLOUD_STT["last"] = "groq"
                 return ""                              # only noise: nothing to invent a sentence from
-            text = _whisper_groq(speech, _cloud_prompt(prompt), drop_ghosts)
+            cue = _cloud_prompt(prompt)
+            text = _whisper_groq(speech, cue, drop_ghosts)
+            if _prompt_echo(text, cue):
+                print(f"  Whisper bei Groq hat nur den Hinweis wiederholt, verworfen: {text[:80]!r}", flush=True)
+                text = ""
             _CLOUD_STT["last"] = "groq"
             return text
         except Exception as e:  # noqa: BLE001 — limit, timeout, no internet: the own model is always there

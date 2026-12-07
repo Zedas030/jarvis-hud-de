@@ -373,6 +373,14 @@ def _consume(p, started, session_id):
             continue
 
         if kind == "assistant":
+            # Limit reached, not logged in, billing: the CLI answers with a made-up message
+            # ("You've hit your 5-hour limit · resets 8:10pm", model "<synthetic>", 0 tokens). That is an
+            # error, not an answer, or the stand-ins (fallback_llm) never get the turn (02.12.2026).
+            if not text_seen and ((ev.get("message") or {}).get("model") == "<synthetic>" or ev.get("error")):
+                text = " ".join(b.get("text", "") for b in (ev.get("message") or {}).get("content") or []
+                                if isinstance(b, dict) and b.get("type") == "text").strip()
+                yield dict(t="error", message=(text or str(ev.get("error") or "Claude returned an error"))[:400])
+                return
             u = (ev.get("message") or {}).get("usage") or {}
             if u:
                 last_usage = u
@@ -408,7 +416,7 @@ def _consume(p, started, session_id):
 
         if kind == "result":
             usage = ev.get("usage") or last_usage or {}
-            if ev.get("subtype") != "success" and not text_seen:
+            if (ev.get("subtype") != "success" or ev.get("is_error")) and not text_seen:
                 yield dict(t="error", message=str(ev.get("result") or "Claude returned an error")[:400])
                 return
             if not text_seen and ev.get("result"):

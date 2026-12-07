@@ -141,6 +141,7 @@ def _session():
             "jarvis_musik_sonos",       # "Musik wandert mit" moved a song onto the bedroom Sonos: add the rest of the queue
             "jarvis_musik_wohnzimmer",  # ... and brought it back onto the living-room soundbar: put the playlist back on
             "jarvis_geraet_fertig",     # a washing machine or dishwasher finished (HA automation "Jarvis: Gerät fertig melden")
+            "jarvis_ansage",            # Haus-Extras (02.12.2026): Adventskalender, Wrapped, PV sentence (watchers.ANNOUNCEMENTS)
         ]
         sub_ids = {}
         for n, etype in enumerate(subs, start=3):
@@ -198,6 +199,12 @@ def _session():
                     watchers.appliance_done((msg.get("event") or {}).get("data") or {})
                 except Exception as e:  # noqa: BLE001 — never let it break the live view
                     log.warning("appliance_done: %s", str(e)[:120])
+            elif msg.get("type") == "event" and (msg.get("event") or {}).get("event_type") == "jarvis_ansage":
+                try:
+                    import watchers
+                    watchers.announcement((msg.get("event") or {}).get("data") or {})
+                except Exception as e:  # noqa: BLE001 — never let it break the live view
+                    log.warning("announcement: %s", str(e)[:120])
             elif msg.get("type") == "event":
                 data = (msg.get("event") or {}).get("data") or {}
                 _satellite(data)

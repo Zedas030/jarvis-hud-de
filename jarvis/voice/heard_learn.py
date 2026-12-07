@@ -43,7 +43,8 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 ENABLED = os.environ.get("JARVIS_HEARD_LEARN", "1").strip().lower() not in ("0", "false", "no", "off", "aus")
 STATE = pathlib.Path(os.environ.get("JARVIS_HEARD_LEARN_STATE", ROOT / "logs" / "heard_learn.json"))
-USAGE = pathlib.Path(os.environ.get("JARVIS_HEARD_LEARN_USAGE", ROOT / "logs" / "usage.jsonl"))
+USAGE = pathlib.Path(os.environ.get("JARVIS_HEARD_LEARN_USAGE")
+                     or os.environ.get("JARVIS_USAGE_LOG", ROOT / "logs" / "usage.jsonl"))
 HOUR = int(os.environ.get("JARVIS_HEARD_LEARN_HOUR", "3") or 3)
 DAYS = int(os.environ.get("JARVIS_HEARD_LEARN_DAYS", "14") or 14)
 MAX_WORDS = int(os.environ.get("JARVIS_HEARD_LEARN_WORDS", "6") or 6)

@@ -317,7 +317,7 @@ def _tts_status():
 
 
 # ── usage log ────────────────────────────────────────────────
-USAGE_LOG = ROOT / "logs" / "usage.jsonl"
+USAGE_LOG = pathlib.Path(os.environ.get("JARVIS_USAGE_LOG", ROOT / "logs" / "usage.jsonl"))
 
 
 def log_usage(route, model, groups, usage, system_chars=0, prefix_chars=0, message="", reply="", ms=0, warm=None):
@@ -1267,8 +1267,10 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
         if failed:
-            self._local_llm(message, prefix, emit, t0, is_briefing, f"Claude-Fehler ({failed[:80]})",
-                            route["groups"])
+            # the rate-limit event of this very turn already landed in state.json
+            why = ("Claude-Limit erreicht" if fallback_llm.claude_blocked(commands.load().get("usage"))
+                   else f"Claude-Fehler ({failed[:80]})")
+            self._local_llm(message, prefix, emit, t0, is_briefing, why, route["groups"])
 
     @staticmethod
     def _music_quiet(ev, tools, emit):

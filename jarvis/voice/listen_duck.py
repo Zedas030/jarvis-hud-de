@@ -29,6 +29,7 @@ TVS names its address per room; its music volume goes to DUCK_TV of itself, the 
   JARVIS_LISTEN_DUCK_TV       0.1 = factor for such a TV's volume
   JARVIS_ADB                  adb.exe (empty = from PATH)
   JARVIS_SOUNDBAR_HOST        e.g. 10.0.0.184; empty = no soundbar
+  JARVIS_LISTEN_DUCK_BAR      the room(s) the soundbar stands in, comma list like WHERE (default: WHERE)
   JARVIS_LISTEN_DUCK_STATE    logs/listen_duck.json — what is turned down right now, so a Jarvis that
                               restarts in between (code change, crash) puts it back on the next start
 """
@@ -56,6 +57,9 @@ GRACE_S = 1.5        # after the satellite stops listening, before asking whethe
 QUIET_S = 0.8        # Jarvis silent this long -> the answer is over
 POLL_S = 0.25
 SOUNDBAR = os.environ.get("JARVIS_SOUNDBAR_HOST", "").strip()
+# 03.12.2026 the soundbar moved to the bedroom TV (optical in): the Fire TV's own volume over ADB no longer
+# changes what comes out of the bar, so the bar has to be muted there, and no longer next to the PC.
+BAR_ROOMS = [w.strip().lower() for w in os.environ.get("JARVIS_LISTEN_DUCK_BAR", "").split(",") if w.strip()] or WHERE
 DUCK_PLAYER = max(0.0, min(1.0, float(os.environ.get("JARVIS_LISTEN_DUCK_PLAYER", "0.08") or 0)))
 KNOB = 0.02          # further than this from DUCK_PLAYER afterwards: he turned it himself
 
@@ -134,8 +138,13 @@ def _in(satellite, rooms):
 
 
 def applies(satellite):
-    """A satellite in a room of the PC and the soundbar."""
+    """A satellite in the PC's room."""
     return bool(_in(satellite, WHERE))
+
+
+def bar_here(satellite):
+    """A satellite in the soundbar's room."""
+    return bool(SOUNDBAR) and bool(_in(satellite, BAR_ROOMS))
 
 
 def players_for(satellite):
@@ -456,8 +465,8 @@ def _jarvis_talking():
 
 def start(satellite):
     """The satellite began listening. Never raises."""
-    here, players, tvs = applies(satellite), players_for(satellite), tvs_for(satellite)
-    if not here and not players and not tvs:
+    here, bar, players, tvs = applies(satellite), bar_here(satellite), players_for(satellite), tvs_for(satellite)
+    if not here and not bar and not players and not tvs:
         return []
     done = []
     with _LOCK:
@@ -470,6 +479,7 @@ def start(satellite):
                     done.append(f"PC x{n}")
             except Exception as e:  # noqa: BLE001 — no pycaw / not Windows: nothing to turn down
                 log.debug("pc: %s", str(e)[:120])
+        if bar:
             try:
                 if not _STATE["bar_muted"] and _bar_down():
                     done.append("Soundbar stumm")

@@ -12,9 +12,11 @@ for every turn via --mcp-config. Two tools:
 """
 import json
 import os
+import random
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -193,8 +195,9 @@ TOOLS += [
                         "separated by | in ONE call (\"Beispielshop|Beispielbank|Newsletter\"), never one call per sender — every "
                         "call logs into each mailbox again. Or `all`=true for every "
                         "unread mail. With `all` and more than 15 mails nothing is marked at first: the tool returns "
-                        "the list, you tell the user which ones look important, and only after his go call again "
-                        "with `reviewed`=true. `unread`=true does the opposite: marks matching read mails as unread "
+                        "the list, you tell the user which ones look important and always end by asking whether to mark "
+                        "them all as read; when he says yes, call again with `all`=true and `reviewed`=true (a second "
+                        "`all` call within 15 minutes marks anyway — never read the list out twice). `unread`=true does the opposite: marks matching read mails as unread "
                         "again; `unread`=true + `last_batch`=true restores exactly the mails marked last time. "
                         "Harmless and reversible."),
         "inputSchema": {
@@ -1185,6 +1188,12 @@ def _music_room(room):
     if not spotify.configured():
         return "Dafür brauche ich das Spotify-Login (docs/installation.md → Konfiguration → Spotify), die Medientasten erreichen nur den PC."
     name, device, player = speakers.spotify_device(room)
+    if player:
+        # Sonos to Sonos (03.12.2026): the target joins the playing one's group, which then leaves — queue, second
+        # and source (Spotify Connect, wake-up music) stay, as in the HA automation "Musik wandert mit"
+        playing = _sonos_playing(exclude=player)
+        if playing and _sonos_group_move(playing, player):
+            return f"Die Musik läuft jetzt {_in_room(name)}."
     src = _speaker_stream(player)
     if src and src[0] == player:
         return f"Die Musik läuft schon im {name}."
@@ -1244,6 +1253,8 @@ def _room_device(room):
         time.sleep(MUSIC_ROOM_PAUSE_S)
         devs = spotify.devices()
         dev = spotify.find_device(device or room, devs)
+    if not dev and player:
+        dev = _active_on(device or room)          # a Sonos is never in Spotify's list, only active (03.12.2026)
     stand_in = ""
     if not dev and fallback:
         dev = spotify.find_device(fallback, devs)
@@ -1265,6 +1276,8 @@ def _music_liked(room):
     if not spotify.configured():
         return "Dafür brauche ich das Spotify-Login (docs/installation.md → Konfiguration → Spotify)."
     dev, where, player, stand_in, err = _room_device(room)
+    if err and player:
+        return _sonos_liked(player, where)
     if err:
         return err
     src = _speaker_stream(player)
@@ -1345,6 +1358,13 @@ def _music_artist(artist, room):
     if not spotify.configured():
         return "Dafür brauche ich das Spotify-Login (docs/installation.md → Konfiguration → Spotify)."
     dev, where, player, stand_in, err = _room_device(room)
+    if err and player:
+        name, tracks = spotify.artist_tracks(artist)
+        if not tracks:
+            return f"Bei Spotify habe ich „{artist}“ nicht gefunden."
+        if not _sonos_start(player, tracks):
+            return f"Der Sonos {_in_room(where)} hat {name} nicht angenommen."
+        return f"{name} läuft jetzt {_in_room(where)}."
     if err:
         return err
     src = _speaker_stream(player)
@@ -1391,6 +1411,137 @@ def _pause_speaker(src):
         _ha("/api/services/media_player/media_pause", {"entity_id": src[0]})
     except Exception:  # noqa: BLE001 — the account plays one stream at a time: Spotify stops it anyway
         pass
+
+
+# ── Sonos rooms (03.12.2026: Sonos Era 100 SL in the Wohnzimmer, Era 100 in the Schlafzimmer) ──
+# Spotify's Web API never lists a Sonos as a Connect device (only while it plays, as the active one), so music for a
+# Sonos room goes through Home Assistant: group moves between the two Sonos, own queues for liked songs and artists.
+SONOS_LIKED_MAX = int(os.environ.get("JARVIS_SONOS_LIKED_MAX", "48") or 48)
+_NOT_MUSIC = re.compile(r"/api/tts_proxy/|/api/tts/|/sonos/(live/)?[0-9a-f]{32}[.]|/local/jarvis/")
+
+
+def _active_on(device):
+    """Spotify's active device when it carries `device`'s name -> {"id", "name"} or None."""
+    import spotify
+    try:
+        st = spotify.playback()
+    except Exception:  # noqa: BLE001
+        return None
+    if st and st.get("device_id") and (st.get("device_name") or "").lower() == str(device or "").lower():
+        return {"id": st["device_id"], "name": st["device_name"]}
+    return None
+
+
+def _sonos_playing(exclude=""):
+    """The room player playing music right now (Spotify Connect, its own queue, the wake-up music) other than
+    `exclude` — not an announcement, Jarvis' clip or the bathroom birds. -> entity or ""."""
+    try:
+        states, _here = _speaker_states()
+    except Exception:  # noqa: BLE001 — HA down
+        return ""
+    for p, s in states:
+        a = s.get("attributes") or {}
+        if p != exclude and s.get("state") == "playing" and not _NOT_MUSIC.search(str(a.get("media_content_id") or "")):
+            return p
+    return ""
+
+
+def _sonos_group_move(src, dst):
+    """The music of Sonos `src` onto Sonos `dst` the Sonos way: `dst` joins `src`'s group, then `src` leaves it.
+    -> True when `dst` plays afterwards."""
+    def state(eid):
+        return _ha(f"/api/states/{eid}") or {}
+    try:
+        _ha("/api/services/media_player/join", {"entity_id": src, "group_members": [dst]})
+        for _ in range(20):
+            if dst in ((state(src).get("attributes") or {}).get("group_members") or []):
+                break
+            time.sleep(0.5)
+        else:
+            return False
+        time.sleep(1)
+        _ha("/api/services/media_player/unjoin", {"entity_id": src})
+        for _ in range(16):
+            if state(dst).get("state") == "playing":
+                return True
+            time.sleep(0.5)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Sonos-Gruppe %s -> %s: %s", src, dst, str(e)[:120])
+    return False
+
+
+def _sonos_start(player, uris, shuffle=False):
+    """`uris` (spotify:track:…) as the Sonos' own queue: other music paused, the first track at once, the rest
+    appended in a thread (one HA call per track, ~0.2 s each)."""
+    import spotify
+    uris = list(uris)
+    if not uris:
+        return False
+    if shuffle:
+        random.shuffle(uris)
+    other = _sonos_playing(exclude=player)
+    try:
+        if spotify.playing()[0]:
+            spotify.pause_active()                # Spotify elsewhere (phone, PC, a Sonos via Connect)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        _ha("/api/services/media_player/play_media", {"entity_id": player, "media_content_type": "music",
+                                                      "media_content_id": uris[0], "enqueue": "replace"})
+    except Exception as e:  # noqa: BLE001
+        log.warning("Sonos %s: %s", player, str(e)[:120])
+        return False
+    if other:
+        _pause_speaker((other,))
+
+    def rest():
+        for u in uris[1:]:
+            try:
+                _ha("/api/services/media_player/play_media", {"entity_id": player, "media_content_type": "music",
+                                                              "media_content_id": u, "enqueue": "add"})
+            except Exception as e:  # noqa: BLE001 — one track the Sonos does not take must not cost the rest
+                log.warning("Sonos-Warteschlange %s: %s", u, str(e)[:120])
+
+    # not a daemon: an MCP child that answered must still finish the queue before it exits
+    threading.Thread(target=rest, name="sonos-list").start()
+    return True
+
+
+def _ha_liked_tracks(player):
+    """The newest liked songs (spotify:track:…) through Home Assistant's Spotify integration — its login may read
+    the library, Jarvis' own may not."""
+    def browse(ctype="", cid=""):
+        body = {"entity_id": player}
+        if ctype:
+            body.update(media_content_type=ctype, media_content_id=cid)
+        r = _ha("/api/services/media_player/browse_media?return_response", body) or {}
+        return (r.get("service_response") or {}).get(player) or {}
+    lib = next((c for c in browse().get("children") or [] if c.get("media_content_type") == "spotify://library"), None)
+    if not lib:
+        return []
+    liked = next((c for c in browse(lib["media_content_type"], lib["media_content_id"]).get("children") or []
+                  if c.get("media_content_type") == "spotify://current_user_saved_tracks"), None)
+    if not liked:
+        return []
+    out = []
+    for c in browse(liked["media_content_type"], liked["media_content_id"]).get("children") or []:
+        m = re.search(r"spotify:track:[A-Za-z0-9]{22}", str(c.get("media_content_id") or ""))
+        if m:
+            out.append(m.group(0))
+    return out[:SONOS_LIKED_MAX]
+
+
+def _sonos_liked(player, where):
+    try:
+        tracks = _ha_liked_tracks(player)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Lieblingssongs über HA: %s", str(e)[:120])
+        tracks = []
+    if not tracks:
+        return f"Ihre Lieblingssongs habe ich über Home Assistant nicht bekommen, der Sonos {_in_room(where)} spielt nichts."
+    if not _sonos_start(player, tracks, shuffle=True):
+        return f"Der Sonos {_in_room(where)} hat die Lieblingssongs nicht angenommen."
+    return f"Ihre Lieblingssongs laufen jetzt {_in_room(where)}."
 
 
 SPEAKER_ACTIONS = ("play", "pause", "play_pause", "next", "previous", "volume_up", "volume_down")
@@ -1487,6 +1638,15 @@ def _music_room_ha(player):
     plays it itself, the old device is paused. The position in the playlist is lost — Sonos starts it anew."""
     import spotify
     ctx, track, _ = spotify.now_playing()
+    if ctx.endswith(":collection"):
+        # the liked songs: no URI a Sonos takes — this song first, then the liked list as the Sonos' own queue
+        try:
+            liked = _ha_liked_tracks(player)
+        except Exception:  # noqa: BLE001
+            liked = []
+        if liked:
+            random.shuffle(liked)
+            return _sonos_start(player, ([track] if track else []) + [t for t in liked if t != track])
     uri = ctx if ctx.startswith(("spotify:playlist:", "spotify:album:", "spotify:artist:")) else track
     if not uri:
         return False
@@ -1565,6 +1725,11 @@ MAIL_MARKED = os.environ.get("JARVIS_MAIL_MARKED", os.path.join(HERE, "logs", "m
 # Marking more unread mails than this at once first returns the list instead (the user wants to hear
 # the important ones before a whole pile disappears as "read" — 19.11.2026, 240 mails marked unseen).
 MAIL_REVIEW_MIN = max(1, int(os.environ.get("JARVIS_MAIL_REVIEW_MIN", "15")))
+# The list was read out, the user said "ja" — and the model called again without reviewed=true, so the
+# list came back eight times (03.12.2026). The tool remembers that it showed the list: the next "all" call
+# within this many minutes is the user's go and marks.
+MAIL_REVIEW_PENDING = os.environ.get("JARVIS_MAIL_REVIEW_PENDING", os.path.join(HERE, "logs", "mail_review.json"))
+MAIL_REVIEW_TTL_MIN = float(os.environ.get("JARVIS_MAIL_REVIEW_TTL_MIN", "15"))
 _MAIL_HEADERS = "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])"
 
 
@@ -1731,6 +1896,29 @@ def _mail_search(args):
 MAIL_MARK_TIMEOUT = float(os.environ.get("JARVIS_MAIL_MARK_TIMEOUT", "12"))
 
 
+def _mail_review_note(q):
+    """Remember that the list for "all" (with these search terms) was just shown; None forgets it."""
+    try:
+        if q is None:
+            if os.path.exists(MAIL_REVIEW_PENDING):
+                os.remove(MAIL_REVIEW_PENDING)
+            return
+        os.makedirs(os.path.dirname(MAIL_REVIEW_PENDING), exist_ok=True)
+        with open(MAIL_REVIEW_PENDING, "w", encoding="utf-8") as fh:
+            json.dump({"ts": time.time(), "search": q}, fh, ensure_ascii=False)
+    except OSError as e:
+        log.warning("mail_review not saved: %s", e)
+
+
+def _mail_review_pending(q):
+    try:
+        with open(MAIL_REVIEW_PENDING, encoding="utf-8") as fh:
+            p = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    return p.get("search") == q and time.time() - float(p.get("ts") or 0) < MAIL_REVIEW_TTL_MIN * 60
+
+
 def _mail_mark(args):
     import datetime as dt
     import mailboxes
@@ -1773,14 +1961,18 @@ def _mail_mark(args):
     total = sum(len(h) for _, h in found)
     if not total:
         return "Keine passenden " + ("gelesenen" if unread else "ungelesenen") + " Mails gefunden." + note
-    if not unread and args.get("all") and total > MAIL_REVIEW_MIN and not args.get("reviewed"):
+    review = not unread and args.get("all") and total > MAIL_REVIEW_MIN
+    if review and not args.get("reviewed") and not _mail_review_pending(q):
         # a pile: the user hears what looks important first — nothing is marked yet
         rows = sorted(((s.timestamp() if s else 0, _mail_line(f"[{acc['name']}] " if many else "", f, subj, s))
                        for acc, hits in found for _, f, subj, s in hits), key=lambda r: -r[0])
+        _mail_review_note(q)
         return (f"NICHTS markiert: {total} ungelesene Mails passen.{note} Sag dem User zuerst kurz, welche davon "
                 "wichtig aussehen (Rechnungen, Mahnungen, Bank, Behörden, Verträge, Termine, Pakete, Mails von "
-                "Menschen statt Newslettern) — Werbung und Newsletter nur als Anzahl. Erst wenn er dann sagt, dass "
-                "markiert werden soll, mail_mark_read noch einmal mit denselben Angaben und reviewed=true.\n"
+                "Menschen statt Newslettern) — Werbung und Newsletter nur als Anzahl. Schließ IMMER mit der Frage "
+                f"„Soll ich alle {total} als gelesen markieren?“ ab. Sagt er ja (ok, mach, passt), ruf "
+                "mail_mark_read noch einmal mit all=true und reviewed=true auf — dann wird markiert; lies die "
+                "Liste dann NICHT noch einmal vor. Sagt er nein, nichts aufrufen.\n"
                 + "\n".join(t for _, t in rows[:300]))[:30000]
     by_key = {acc["key"]: hits for acc, hits in found}
 
@@ -1795,6 +1987,8 @@ def _mail_mark(args):
     hit = [(acc, h) for acc, hits in done for h in hits]
     if not hit:
         return "Markieren hat nicht geklappt." + note
+    if review:
+        _mail_review_note(None)   # done: the next "alle gelesen" starts with the list again
     if not unread:   # remember the batch, so "welche hast du markiert?" and "mach die wieder ungelesen" work
         mails = [{"account": acc["key"], "uid": u.decode(), "from": f, "subject": subj,
                   "date": s.strftime("%d.%m.%Y %H:%M") if s else ""} for acc, (u, f, subj, s) in hit]
@@ -2106,6 +2300,11 @@ def _syno(params, sid=None):
 
 
 def _nas_status():
+    import dashboard
+    if dashboard.nas_asleep():
+        return ("NAS schläft planmäßig (nas-power auf dem Pi, seit 03.12.2026): Es läuft nur, wenn Sicherungen es brauchen, "
+                "und wird dafür per Wake-on-LAN geweckt. Von Hand wecken: ssh pi@10.0.0.110 nas-power wach 2 "
+                "(= 2 Stunden an). Kein Fehler.")
     if not (SYNO_USER and SYNO_PASSWORD):
         return ("NAS noch nicht verbunden: In .env fehlen SYNOLOGY_USER und SYNOLOGY_PASSWORD (eigener DSM-Benutzer "
                 "in der Gruppe administrators, ohne Zwei-Faktor). Das trägt der User selbst ein.")

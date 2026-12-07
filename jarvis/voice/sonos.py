@@ -608,7 +608,7 @@ def say(eid, chunks, mime, text="", quiet=False):
                 _ha("/api/services/media_player/play_media", {
                     "entity_id": eid, "media_content_id": f"{start()}/sonos/live/{live.token}.mp3",
                     "media_content_type": "music", "announce": True,
-                    "extra": {"volume": _percent(voice_volume(quiet))}})
+                    "extra": {"volume": _percent(speaker_volume(eid, quiet))}})
             except Exception as e:  # noqa: BLE001
                 with live.cond:
                     live._close()
@@ -687,6 +687,28 @@ def voice_volume(quiet=False, now=None):
     return VOLUME
 
 
+def _scales(text):
+    out = {}
+    for part in (text or "").split(","):
+        eid, _, f = part.strip().partition("=")
+        try:
+            if re.fullmatch(r"media_player\.[a-z0-9_]+", eid.strip()):
+                out[eid.strip()] = max(0.05, min(2.0, float(f)))
+        except ValueError:
+            pass
+    return out
+
+
+# Per speaker on top of the volumes above, "media_player.x=0.7": the living-room Era 100 SL was too loud at the
+# bedroom's 63 % (Nutzer, 03.12.2026). Night and late volumes scale the same way.
+SCALES = _scales(os.environ.get("JARVIS_SONOS_VOLUME_SCALE", ""))
+
+
+def speaker_volume(eid, quiet=False, now=None):
+    """voice_volume() for this speaker, with its JARVIS_SONOS_VOLUME_SCALE factor."""
+    return voice_volume(quiet, now) * SCALES.get(eid, 1.0)
+
+
 def _percent(v):
     """HA hands the announce volume to the Sonos audio-clip API unchanged, and that wants 0-100:
     0.35 arrived as 0 — the music dipped for a silent clip."""
@@ -705,5 +727,5 @@ def play(eid, data, mime, text="", quiet=False):
     guard_music(eid, secs)
     _ha("/api/services/media_player/play_media", {
         "entity_id": eid, "media_content_id": url, "media_content_type": "music",
-        "announce": True, "extra": {"volume": _percent(voice_volume(quiet))}})
+        "announce": True, "extra": {"volume": _percent(speaker_volume(eid, quiet))}})
     return secs

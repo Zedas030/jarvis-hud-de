@@ -106,5 +106,22 @@ class Call(unittest.TestCase):
         self.assertFalse(img.exists())
 
 
+class UsageLogStaysInTheTempFolder(unittest.TestCase):
+    # 01.12.2026: every run of this file added a "background:vision" line to the server's real logs/usage.jsonl
+    def test_writers_and_readers_never_point_at_the_real_log(self):
+        import background
+        import heard_learn
+        import learning
+        import suggestions
+        real = pathlib.Path(__file__).resolve().parents[1] / "logs"
+        for path in (background.USAGE_LOG, learning.USAGE, suggestions.USAGE_LOG, heard_learn.USAGE):
+            self.assertFalse(pathlib.Path(path).resolve().is_relative_to(real), path)   # other tests use own temp files
+
+    def test_background_log_lands_in_tmp(self):
+        import background
+        background._log("vision", "sonnet", {}, "frage", "antwort", 0)
+        self.assertIn('"background:vision"', background.USAGE_LOG.read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()
