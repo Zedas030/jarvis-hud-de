@@ -15,6 +15,12 @@ So a wake-up is judged by what follows it:
             "listening" straight back to "idle", no audio ever reaches Jarvis, and its pipeline run shows
             stt-vad-start without stt-end -> confirmed. A request that is only the name ("Jarvis.") is the same.
             The same jump with no speech at all is the firmware's 5-s timeout                -> silent, suspected
+  button    the button on the satellite pressed while it listens (Nutzer, 08.12.2026: "per Druck auf den Knopf
+            soll er merken, dass es eine Fehlauslösung war"). Both firmwares stop the run on a single press
+            (voice_assistant.stop), exactly like a second "Jarvis": "listening" -> "idle", nothing reaches Jarvis.
+            Told apart from the timeout by time: Home Assistant's run ends after 5.0 s on the timeout, earlier
+            when it was stopped on the device without speech (BUTTON_S)                 -> confirmed.
+            A press while someone speaks (TV) cannot be told from a second "Jarvis": logged as "again".
   silent    nobody said anything until the satellite gave up (5 s)        -> suspected
   ignored   words not meant for Jarvis (the model answered IGNORIEREN)    -> suspected
   marked    afterwards, with the next request: "Jarvis, Fehlalarm" / "Das war eine Fehlauslösung" (Nutzer,
@@ -74,8 +80,9 @@ LEVELS = ["Very sensitive", "Moderately sensitive", "Slightly sensitive"]
 LEVEL_DE = {"Very sensitive": "sehr empfindlich", "Moderately sensitive": "mittel", "Slightly sensitive": "wenig empfindlich"}
 SENSITIVITY = re.compile(r"^select\.[a-z0-9_]+_wake_word_sensitivity$")
 KIND_DE = {"stopp": "Stopp", "again": "„Jarvis“ nochmal", "silent": "nichts gesagt", "ignored": "nicht an mich gerichtet",
-           "marked": "nachträglich gemeldet", "voice": "fremde Stimme"}
+           "marked": "nachträglich gemeldet", "voice": "fremde Stimme", "button": "Knopf gedrückt"}
 TIMEOUT_S = (4.6, 6.5)   # the firmware's no-speech stop (5 s after listening began), as Jarvis sees it
+BUTTON_S = 4.3           # stopped on the device without speech before this (HA run, else as Jarvis saw it): the button
 NAME_ONLY = re.compile(r"^ (?:(?:hey|hallo|ok|okay|ach|nee|nein|ne) )*(?:jarvis )+$")
 LAST_N = 3               # finished wake-ups kept in memory (with their audio) for a later "Fehlalarm"
 
@@ -208,10 +215,11 @@ def is_stop(text):
     return any(bool(router.STOP_TALK.match(t)) or bool(NAME_ONLY.match(t)) for t in _whole_and_last(text))
 
 
-def ended(satellite, now=None, spoke=None):
+def ended(satellite, now=None, spoke=None, secs=None):
     """satellite_quiet: the satellite went from "listening" straight back to "idle" — it stopped by itself and
-    sent nothing to hear: a second "Jarvis" (confirmed) or the 5-s timeout with nobody speaking (suspected).
-    `spoke` (tests): whether Home Assistant's VAD heard speech; None = ask Home Assistant. Runs in a thread."""
+    sent nothing to hear: a second "Jarvis" or its button (confirmed) or the 5-s timeout with nobody speaking
+    (suspected). `spoke`/`secs` (tests): whether Home Assistant's VAD heard speech and how long its run took;
+    spoke None = ask Home Assistant. Runs in a thread."""
     if not ENABLED or not satellite:
         return None
     now = time.time() if now is None else now
@@ -223,29 +231,36 @@ def ended(satellite, now=None, spoke=None):
     entry = None
     if not _real_stop(p):                # a wake-up that cut off an answer: ending it was the point
         if spoke is None:
-            spoke = _safe(lambda: _vad_heard(p["at"]), None)
+            spoke, secs = _safe(lambda: _run_debug(p["at"]), (None, None))
+        took = now - p["at"]
         if spoke is None:                # Home Assistant could not say: the timeout ends at a fixed time
-            spoke = not (TIMEOUT_S[0] <= now - p["at"] <= TIMEOUT_S[1])
+            spoke = not (TIMEOUT_S[0] <= took <= TIMEOUT_S[1])
         p["heard_at"] = now
-        entry = record(p, "again", True, now) if spoke else record(p, "silent", False, now)
+        if spoke:
+            entry = record(p, "again", True, now)
+        elif (took if secs is None else secs) < BUTTON_S:
+            entry = record(p, "button", True, now)      # no speech, ended before the timeout: the button
+        else:
+            entry = record(p, "silent", False, now)
     with _LOCK:
         _done(p, entry)
     return entry
 
 
-def _vad_heard(at):
-    """Home Assistant's debug record of the pipeline run that started at `at` (epoch s): True = its VAD heard
-    speech and the run ended without a transcript (stopped on the device), False = no speech, None = not found."""
+def _run_debug(at):
+    """Home Assistant's debug record of the pipeline run that started at `at` (epoch s) -> (spoke, secs):
+    spoke True = its VAD heard speech and the run ended without a transcript (stopped on the device), False = no
+    speech, None = not found; secs = run-start to run-end (None = unknown)."""
     import datetime
     import ha_events
     from websockets.sync.client import connect
     if not ha_events.HA_URL or not ha_events.HA_TOKEN:
-        return None
+        return None, None
     with connect(ha_events._ws_url(), open_timeout=5, close_timeout=2, max_size=16 * 1024 * 1024) as ws:
         json.loads(ws.recv(timeout=5))
         ws.send(json.dumps({"type": "auth", "access_token": ha_events.HA_TOKEN}))
         if json.loads(ws.recv(timeout=5)).get("type") != "auth_ok":
-            return None
+            return None, None
         seq = [0]
 
         def call(msg):
@@ -268,11 +283,15 @@ def _vad_heard(at):
                 if gap <= 3 and (best is None or gap < best[0]):
                     best = (gap, pl["id"], run["pipeline_run_id"])
         if not best:
-            return None
+            return None, None
         events = call({"type": "assist_pipeline/pipeline_debug/get", "pipeline_id": best[1],
                        "pipeline_run_id": best[2]}).get("events") or []
     kinds = {e.get("type") for e in events}
-    return "stt-vad-start" in kinds and "stt-end" not in kinds
+    times = {e.get("type"): e.get("timestamp") for e in events}
+    secs = None
+    if times.get("run-start") and times.get("run-end"):
+        secs = round(ts(times["run-end"]) - ts(times["run-start"]), 2)
+    return "stt-vad-start" in kinds and "stt-end" not in kinds, secs
 
 
 # ── context ───────────────────────────────────────────────────

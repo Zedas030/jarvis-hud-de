@@ -363,9 +363,9 @@ class Marked(Base):
 class SecondJarvis(Base):
     """Nutzer, 26.11.2026: "Jarvis" said again while the satellite listens stops it on the device."""
 
-    def stop_on_device(self, sat=SAT, spoke=True):
+    def stop_on_device(self, sat=SAT, spoke=True, secs=None):
         """The firmware's voice_assistant.stop: listening -> idle, nothing reaches /api/hear."""
-        with unittest.mock.patch.object(wake_learn, "_vad_heard", return_value=spoke), \
+        with unittest.mock.patch.object(wake_learn, "_run_debug", return_value=(spoke, secs)), \
                 unittest.mock.patch.object(threading, "Thread", Inline):
             ha_events._satellite(change(sat, "listening", "idle"))
 
@@ -378,15 +378,31 @@ class SecondJarvis(Base):
 
     def test_no_speech_until_the_timeout_is_only_suspected(self):
         self.wake()
-        self.stop_on_device(spoke=False)
+        self.stop_on_device(spoke=False, secs=5.0)
         self.assertEqual([(e["kind"], e["confirmed"]) for e in self.log()], [("silent", False)])
+
+    def test_the_button_is_a_confirmed_false_wake(self):
+        """Nutzer, 08.12.2026: a press on the satellite's button while it listens = false wake-up."""
+        self.wake()
+        self.stop_on_device(spoke=False, secs=1.8)          # HA: no speech, run over long before the 5-s timeout
+        (e,) = self.log()
+        self.assertEqual((e["kind"], e["confirmed"], e["clips"]), ("button", True, []))
+        self.assertIn("schon", router.run_local("Fehlalarm"))
+
+    def test_without_the_run_time_jarvis_own_clock_decides(self):
+        t0 = time.time()
+        for after, kind in ((2.0, "button"), (4.9, "silent")):
+            self.wake()
+            wake_learn._PENDING[SAT]["at"] = t0 - after
+            wake_learn.ended(SAT, now=t0, spoke=False, secs=None)
+        self.assertEqual([e["kind"] for e in self.log()], ["button", "silent"])
 
     def test_ha_cannot_tell_then_the_time_decides(self):
         t0 = time.time()
         for after, kind in ((5.2, "silent"), (3.0, "again"), (12.0, "again")):
             self.wake()
             wake_learn._PENDING[SAT]["at"] = t0 - after
-            with unittest.mock.patch.object(wake_learn, "_vad_heard", side_effect=OSError("no HA")):
+            with unittest.mock.patch.object(wake_learn, "_run_debug", side_effect=OSError("no HA")):
                 wake_learn.ended(SAT, now=t0)
         self.assertEqual([e["kind"] for e in self.log()], ["silent", "again", "again"])
 

@@ -249,28 +249,60 @@ if pc_link.REMOTE and _pc_later not in pc_link.ON_CONNECT:
 
 # ---- the soundbar: Samsung multiroom API (HW-J8500), the TV plays through it
 
+# 07.12.2026: from 05.12. evening on the bar was never muted again while the bedroom TV ran (06.12. 00:10, 08:07,
+# 23:37, TV on per its socket) and nobody saw why: every failure went to the debug log. The bar on Wi-Fi in the
+# bedroom answers late now and then (1.5 s was the limit). Now: longer limit, a second try, the mute counts as ours
+# before the call (a late mute is still taken back), the result is read back, and every miss is in the log.
+BAR_TIMEOUT_S = 3.0
+
+
 def _bar(cmd, *params):
     """One UIC command -> response text ('' when the soundbar is off or answers nothing)."""
     xml = f"<name>{cmd}</name>" + "".join(f'<p type="str" name="{k}" val="{v}"/>' for k, v in params)
     url = f"http://{SOUNDBAR}:55001/UIC?cmd=" + urllib.parse.quote(xml)
-    with urllib.request.urlopen(url, timeout=1.5) as r:
+    with urllib.request.urlopen(url, timeout=BAR_TIMEOUT_S) as r:
         return r.read(4000).decode("utf-8", "replace")
 
 
-def _bar_down():
+def _bar_twice(cmd, *params):
+    try:
+        return _bar(cmd, *params)
+    except Exception:  # noqa: BLE001 — once more; the second failure goes to the caller
+        time.sleep(0.2)
+        return _bar(cmd, *params)
+
+
+def _bar_muted_now():
+    """True / False, None when the bar does not answer."""
+    try:
+        return "<mute>on</mute>" in _bar_twice("GetMute")
+    except Exception as e:  # noqa: BLE001
+        log.info("Soundbar antwortet nicht (%s)", str(e)[:80])
+        return None
+
+
+def _bar_down(notes=None):
+    """Mute the bar. -> True when Jarvis muted it (and will take it back)."""
     if not SOUNDBAR:
         return False
-    if "<mute>on</mute>" in _bar("GetMute"):
+    was = _bar_muted_now()
+    if was:
+        if notes is not None:
+            notes.append("Soundbar war schon stumm")
         return False                     # muted by him: leave it, and leave it muted afterwards
-    _bar("SetMute", ("mute", "on"))
-    _STATE["bar_muted"] = True
+    _STATE["bar_muted"] = True           # before the call: a mute that arrives late is still taken back
+    _bar_twice("SetMute", ("mute", "on"))
+    if _bar_muted_now() is False:        # read back: the bar said ok but plays on -> once more
+        _bar_twice("SetMute", ("mute", "on"))
     return True
 
 
 def _bar_up():
     if _STATE["bar_muted"]:
         _STATE["bar_muted"] = False
-        _bar("SetMute", ("mute", "off"))
+        _bar_twice("SetMute", ("mute", "off"))
+        if _bar_muted_now():             # still muted: once more, never leave his TV silent
+            _bar_twice("SetMute", ("mute", "off"))
 
 
 # ---- a room's speakers in Home Assistant (the bedroom Sonos)
@@ -342,10 +374,22 @@ def _adb(host, script, timeout=4):
     import subprocess
     import hostos
     exe = ADB or shutil.which("adb") or "adb"
-    run = lambda *a: subprocess.run([exe, *a], capture_output=True, text=True, timeout=timeout, **hostos.QUIET)
-    r = run("-s", host, "shell", script)
-    if r.returncode != 0 and ("not found" in r.stderr or "offline" in r.stderr):
-        run("connect", host)             # the TV slept or adb restarted: connect once, then again
+
+    def run(*a, t=timeout):
+        return subprocess.run([exe, *a], capture_output=True, text=True, timeout=t, **hostos.QUIET)
+
+    try:
+        r = run("-s", host, "shell", script)
+        stale = r.returncode != 0 and ("not found" in r.stderr or "offline" in r.stderr or "closed" in r.stderr)
+    except subprocess.TimeoutExpired:
+        # 07.12.2026: after the TV slept, the old link can hang instead of failing -> drop it and connect anew
+        r, stale = None, True
+    if stale:
+        try:
+            run("disconnect", host, t=2)
+        except subprocess.TimeoutExpired:
+            pass
+        run("connect", host, t=4)        # the TV slept or adb restarted: connect once, then again
         r = run("-s", host, "shell", script)
     if r.returncode != 0:
         raise OSError((r.stderr or r.stdout).strip()[:120] or f"adb {r.returncode}")
@@ -381,7 +425,7 @@ def _tvs_down(hosts):
             _STATE["tvs"][host] = [vol, low]
             done.append(f"TV {host.split(':')[0]}")
         except Exception as e:  # noqa: BLE001 — TV off or not on the network
-            log.debug("tv %s: %s", host, str(e)[:120])
+            log.info("TV %s nicht leiser: %s", host, str(e)[:120])
     return done
 
 
@@ -479,14 +523,21 @@ def start(satellite):
                     done.append(f"PC x{n}")
             except Exception as e:  # noqa: BLE001 — no pycaw / not Windows: nothing to turn down
                 log.debug("pc: %s", str(e)[:120])
-        if bar:
-            try:
-                if not _STATE["bar_muted"] and _bar_down():
-                    done.append("Soundbar stumm")
-            except Exception as e:  # noqa: BLE001 — soundbar off or not on the network
-                log.debug("soundbar: %s", str(e)[:120])
-        done += _players_down(players)
-        done += _tvs_down(tvs)
+        notes, bar_done, bar_job = [], [], None
+        if bar and not _STATE["bar_muted"]:
+            def _bar_job():
+                try:
+                    if _bar_down(notes):
+                        bar_done.append("Soundbar stumm")
+                except Exception as e:  # noqa: BLE001 — soundbar off or not on the network
+                    notes.append(f"Soundbar: {str(e)[:80]}")
+            # alongside the TV and the speakers: a bar that answers late must not hold them up
+            bar_job = threading.Thread(target=_bar_job, daemon=True, name="listen-duck-bar")
+            bar_job.start()
+        rest = _players_down(players) + _tvs_down(tvs)
+        if bar_job:
+            bar_job.join(4 * BAR_TIMEOUT_S)
+        done += bar_done + rest
         _save()
         if _STATE["timer"]:
             _STATE["timer"].cancel()
@@ -494,8 +545,9 @@ def start(satellite):
         t.daemon = True
         _STATE["timer"] = t
         t.start()
-    if done:
-        log.info("%s hört zu: leiser %s", satellite, ", ".join(done))
+    if done or notes:
+        log.info("%s hört zu: leiser %s%s", satellite, ", ".join(done) or "nichts",
+                 f" ({'; '.join(notes)})" if notes else "")
     return done
 
 

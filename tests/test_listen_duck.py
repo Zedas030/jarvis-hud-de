@@ -303,8 +303,93 @@ class ListenDuck(unittest.TestCase):
             time.sleep(0.02)
         settle()
         self.assertEqual(self.f.vol[1][1], 0.8)
-        self.assertEqual(self.f.bar_calls, ["GetMute", "SetMute", "SetMute"])
+        # mute, read back; unmute, read back
+        self.assertEqual(self.f.bar_calls, ["GetMute", "SetMute", "GetMute", "SetMute", "GetMute"])
         self.assertEqual(self.f.bar["mute"], "off")
+
+    # 07.12.2026: from 05.12. evening on the bedroom bar was never muted while the TV ran, failures were invisible
+    def test_a_bar_that_answers_late_is_muted_on_the_second_try_and_unmuted_after(self):
+        late = {"n": 0}
+
+        def bar(cmd, *params):
+            if cmd == "SetMute" and late["n"] == 0:
+                late["n"] += 1
+                raise OSError("timed out")
+            return self.f.soundbar(cmd, *params)
+        with mock.patch.object(listen_duck, "_bar", bar), mock.patch.object(listen_duck, "BAR_ROOMS", ["schlafzimmer"]):
+            self.assertEqual(listen_duck.start(BED), ["Soundbar stumm", SONOS])
+            self.assertEqual(self.f.bar["mute"], "on")
+            listen_duck.end(BED)
+            settle()
+        self.assertEqual(self.f.bar["mute"], "off")
+
+    def test_a_mute_that_arrives_after_the_timeout_is_still_taken_back(self):
+        def bar(cmd, *params):
+            r = self.f.soundbar(cmd, *params)
+            if cmd == "SetMute" and params[0][1] == "on":
+                raise OSError("timed out")    # the bar muted, but answered too late (twice)
+            return r
+        with mock.patch.object(listen_duck, "_bar", bar), mock.patch.object(listen_duck, "BAR_ROOMS", ["schlafzimmer"]):
+            listen_duck.start(BED)
+            self.assertEqual(self.f.bar["mute"], "on")
+            listen_duck.end(BED)
+            settle()
+        self.assertEqual(self.f.bar["mute"], "off", "never leave his TV silent")
+
+    def test_a_bar_that_does_not_say_whether_it_is_muted_is_muted_anyway(self):
+        silent = {"n": 2}                         # no answer to the first question, nor to its second try
+
+        def bar(cmd, *params):
+            if cmd == "GetMute" and silent["n"]:
+                silent["n"] -= 1
+                raise OSError("timed out")
+            return self.f.soundbar(cmd, *params)
+        with mock.patch.object(listen_duck, "_bar", bar), mock.patch.object(listen_duck, "BAR_ROOMS", ["schlafzimmer"]):
+            self.assertIn("Soundbar stumm", listen_duck.start(BED))
+            listen_duck.end(BED)
+            settle()
+        self.assertEqual(self.f.bar["mute"], "off")
+
+    def test_a_mute_or_unmute_that_did_not_stick_is_sent_again(self):
+        sticky = {"skip": 1}
+
+        def bar(cmd, *params):
+            if cmd == "SetMute" and sticky["skip"]:
+                sticky["skip"] -= 1
+                self.f.bar_calls.append("SetMute(lost)")
+                return '<response result="ok"/>'
+            return self.f.soundbar(cmd, *params)
+        with mock.patch.object(listen_duck, "_bar", bar), mock.patch.object(listen_duck, "BAR_ROOMS", ["schlafzimmer"]):
+            listen_duck.start(BED)
+            self.assertEqual(self.f.bar["mute"], "on")
+            sticky["skip"] = 1
+            listen_duck.end(BED)
+            settle()
+        self.assertEqual(self.f.bar["mute"], "off")
+
+    def test_why_nothing_went_down_is_in_the_log(self):
+        self.f.bar["mute"] = "on"
+        with mock.patch.object(listen_duck, "BAR_ROOMS", ["schlafzimmer"]), \
+                self.assertLogs(listen_duck.log.name, "INFO") as cm:
+            listen_duck.start(BED)
+        self.assertTrue(any("Soundbar war schon stumm" in m for m in cm.output), cm.output)
+
+
+class Adb(unittest.TestCase):
+    """07.12.2026: after the TV slept, `adb shell` can hang on the old link instead of failing."""
+
+    def test_a_hanging_link_is_dropped_and_connected_anew(self):
+        import subprocess
+        calls = []
+
+        def run(args, **kw):
+            calls.append(args[1:3])
+            if args[1:3] == ["-s", FIRE] and len([c for c in calls if c == ["-s", FIRE]]) == 1:
+                raise subprocess.TimeoutExpired(args, kw.get("timeout"))
+            return subprocess.CompletedProcess(args, 0, stdout="mWakefulness=Awake\nstreamVolume:18", stderr="")
+        with mock.patch("subprocess.run", run), mock.patch.object(listen_duck, "ADB", "adb"):
+            self.assertEqual(listen_duck._tv(FIRE), (True, 18))
+        self.assertEqual([c[0] for c in calls], ["-s", "disconnect", "connect", "-s"])
 
 
 if __name__ == "__main__":

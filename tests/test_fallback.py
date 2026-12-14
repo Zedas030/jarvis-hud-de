@@ -71,7 +71,8 @@ class Chain(unittest.TestCase):
         base = f"http://127.0.0.1:{cls.srv.server_address[1]}"
         cls.saved = {k: dict(v) for k, v in fallback_llm.PROVIDERS.items()}
         for name in ("groq", "gemini"):
-            fallback_llm.PROVIDERS[name].update(url=f"{base}/{name}/chat", key="test")
+            fallback_llm.PROVIDERS[name].update(url=f"{base}/{name}/chat", key="test", models=[name + "-1"],
+                                                model=name + "-1")
         cls.order = list(fallback_llm.ORDER)
         fallback_llm.ORDER[:] = ["groq", "gemini"]
 
@@ -102,9 +103,9 @@ class Chain(unittest.TestCase):
         SCRIPT["gemini"] = [text("Hier Gemini.")]
         evs, reply = self.run_chain()
         self.assertEqual(reply.strip(), "Hier Gemini.")
-        self.assertIn("groq", fallback_llm._COOL)
-        self.assertAlmostEqual(fallback_llm._COOL["groq"]["until"] - time.time(), 150, delta=5)
-        self.assertEqual(fallback_llm.chain(), ["gemini"])     # groq skipped until its retry time
+        self.assertIn("groq:groq-1", fallback_llm._COOL)
+        self.assertAlmostEqual(fallback_llm._COOL["groq:groq-1"]["until"] - time.time(), 150, delta=5)
+        self.assertEqual(fallback_llm.chain(), [("gemini", "gemini-1")])     # groq skipped until its retry time
 
     def test_retry_after_header_and_gemini_delay(self):
         class E:
@@ -121,9 +122,9 @@ class Chain(unittest.TestCase):
         self.assertGreater(fallback_llm._COOL["groq"]["until"] - time.time(), 3 * 3600)
 
     def test_private_turn_never_reaches_gemini(self):
-        self.assertEqual(fallback_llm.chain(["mail"]), ["groq"])
-        self.assertEqual(fallback_llm.chain([], private=True), ["groq"])
-        self.assertEqual(fallback_llm.chain(["weather"]), ["groq", "gemini"])
+        self.assertEqual(fallback_llm.chain(["mail"]), [("groq", "groq-1")])
+        self.assertEqual(fallback_llm.chain([], private=True), [("groq", "groq-1")])
+        self.assertEqual(fallback_llm.chain(["weather"]), [("groq", "groq-1"), ("gemini", "gemini-1")])
         SCRIPT["groq"] = [(429, {}, {"retry-after": "60"})]
         evs, _ = self.run_chain(["calendar"])
         self.assertEqual(evs[-1]["t"], "error")
@@ -151,13 +152,70 @@ class Chain(unittest.TestCase):
         result = SEEN[1][1]["messages"][-1]["content"]
         self.assertTrue("Abgelehnt" in result or "nicht bestätigt" in result, result)
 
-    def test_no_handover_after_an_acting_tool(self):
-        SCRIPT["groq"] = [tool_call("memory_save", {"note": "Test", "text": "x"}), (503, {"error": "down"}, None)]
-        SCRIPT["gemini"] = [text("doppelt")]
+    def test_handover_after_an_acting_tool_says_what_ran(self):
+        # 09.12.2026: Groq switched the heating on, its second round hit the minute limit, and the
+        # turn ended in an error although Gemini was free. Now Gemini finishes without repeating it.
+        SCRIPT["groq"] = [tool_call("memory_save", {"note": "Test", "text": "x"}), (429, {}, {"retry-after": "30"})]
+        SCRIPT["gemini"] = [text("Erledigt, Sir.")]
         evs, reply = self.run_chain(["memory"])
-        self.assertEqual(reply, "")
+        self.assertEqual(reply, "Erledigt, Sir.")
+        handed = [b for n, b in SEEN if n == "gemini"][0]["messages"][-1]["content"]
+        self.assertIn("memory_save", handed)
+        self.assertIn("wiederhole keine", handed)
+        usage = next(e for e in evs if e["t"] == "usage")
+        self.assertEqual(usage["api_calls"], 2)          # groq's round counts too
+
+    def test_no_handover_after_words_were_spoken(self):
+        SCRIPT["groq"] = [text("Hallo")]
+        fallback_llm._COOL.clear()
+        orig = fallback_llm._stream_text
+
+        def broken(resp):
+            yield "Hallo "
+            raise fallback_llm.ProviderError("weg")
+        fallback_llm._stream_text = broken
+        try:
+            evs, reply = self.run_chain()
+        finally:
+            fallback_llm._stream_text = orig
         self.assertEqual(evs[-1]["t"], "error")
         self.assertNotIn("gemini", [n for n, _ in SEEN])
+
+    def test_next_model_of_the_same_provider_takes_over(self):
+        groq = fallback_llm.PROVIDERS["groq"]
+        groq["models"] = ["groq-1", "groq-2"]
+        try:
+            SCRIPT["groq"] = [(429, {}, {"retry-after": "30"}), text("Kleines Modell.")]
+            evs, reply = self.run_chain()
+            self.assertEqual(reply.strip(), "Kleines Modell.")
+            self.assertEqual([b["model"] for _, b in SEEN], ["groq-1", "groq-2"])
+            self.assertEqual(fallback_llm.chain(), [("groq", "groq-2"), ("gemini", "gemini-1")])
+            self.assertTrue(fallback_llm.status()["chain"][0]["ok"])
+        finally:
+            groq["models"] = ["groq-1"]
+
+    def test_slow_model_cools_down_and_next_answers(self):
+        orig = fallback_llm._post
+
+        def slow(p, body, timeout=60):
+            if body["model"] == "groq-1":
+                raise TimeoutError("timed out")
+            return orig(p, body, timeout)
+        fallback_llm._post = slow
+        try:
+            SCRIPT["gemini"] = [text("Schnell.")]
+            _, reply = self.run_chain()
+        finally:
+            fallback_llm._post = orig
+        self.assertEqual(reply.strip(), "Schnell.")
+        self.assertEqual(fallback_llm._COOL["groq:groq-1"]["why"], "zu langsam")
+        self.assertNotIn("groq", fallback_llm._COOL)       # the provider itself stays usable
+
+    def test_reasoning_fields(self):
+        self.assertEqual(fallback_llm._extra("gemini", "gemini-3.5-flash"), {"reasoning_effort": "minimal"})
+        self.assertEqual(fallback_llm._extra("groq", "openai/gpt-oss-120b"), {"reasoning_effort": "low"})
+        self.assertEqual(fallback_llm._extra("groq", "qwen/qwen3.8-27b"), {})
+        self.assertEqual(fallback_llm._extra("ollama", "qwen2.5:7b-instruct"), {})
 
     def test_handover_after_read_only_tool(self):
         SCRIPT["groq"] = [tool_call("memory_search", {"query": "x"}), (429, {}, {"retry-after": "60"})]

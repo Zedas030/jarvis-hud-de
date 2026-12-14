@@ -4,6 +4,12 @@
 #   bash scripts/deploy-server.sh              copy the code; Jarvis restarts itself once nobody is talking
 #   bash scripts/deploy-server.sh --restart    ... and restart the service right away
 #   bash scripts/deploy-server.sh --dry        only show what would be copied
+#   bash scripts/deploy-server.sh --force      deploy even though the server holds changes of its own
+#
+# The server's code folder is a git repo of its own (since 2026-12-07, Claude works there at night):
+# the deploy stops while it holds commits not yet taken over with scripts/server-nacht.sh holen, or
+# uncommitted changes, because copying would overwrite them. After copying, the server commits the new
+# state and moves its tag "deployed"; Claude's Jarvis memory is synced both ways (server-nacht.sh wissen).
 #
 # Travels: everything git knows or would add (tracked + new files that are not ignored) — code, ui,
 # scripts, tests, docs, the *.example configs. Never travels: .env, config/ (except the examples),
@@ -16,11 +22,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-restart=0; dry=0; args=()
+restart=0; dry=0; force=0; args=()
 for a in "$@"; do
     case "$a" in
         --restart) restart=1 ;;
         --dry) dry=1 ;;
+        --force) force=1 ;;
         *) args+=("$a") ;;
     esac
 done
@@ -42,6 +49,17 @@ n=$(wc -l < "$list")
 echo "$n Dateien -> $server:$dir"
 if [ "$dry" = 1 ]; then cat "$list"; exit 0; fi
 
+if [ "$force" = 0 ]; then
+    waiting="$(bash scripts/server-nacht.sh status)"
+    case "$waiting" in
+        "Auf dem Server wartet:"*)
+            echo "$waiting"
+            echo "Abgebrochen: das Kopieren würde diese Änderungen überschreiben."
+            echo "Erst holen (bash scripts/server-nacht.sh holen) oder bewusst überschreiben (--force)."
+            exit 1 ;;
+    esac
+fi
+
 stamp="$(git rev-parse --short HEAD 2>/dev/null || echo '?')$(git diff --quiet 2>/dev/null || echo '+')"
 tar -czf - -T "$list" | ssh -o BatchMode=yes "$server" "
 set -e
@@ -59,8 +77,13 @@ mkdir -p config
 cp -a .deploy-new/. . && rm -rf .deploy-new
 chmod +x start-jarvis.sh deploy/install-service.sh scripts/*.sh 2>/dev/null || true
 echo '$stamp '\$(date '+%Y-%m-%d %H:%M:%S') > .deployed
+if [ -d .git ]; then
+    git add -A && { git commit -q -m \"Deploy vom PC: \$(cat .deployed)\" >/dev/null || true; }
+    git tag -f deployed >/dev/null && git tag -d geholt >/dev/null 2>&1 || true
+fi
 "
 echo "Übertragen (Stand $stamp)."
+bash scripts/server-nacht.sh wissen >/dev/null 2>&1 || echo "(Memory-Abgleich mit dem Server fehlgeschlagen: bash scripts/server-nacht.sh wissen)"
 if [ "$restart" = 1 ]; then
     ssh -o BatchMode=yes "$server" "sudo -n systemctl restart jarvis.service && sleep 4 && systemctl is-active jarvis.service"
 else

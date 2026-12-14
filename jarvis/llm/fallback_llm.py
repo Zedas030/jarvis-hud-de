@@ -19,9 +19,20 @@ jarvis_mcp.py and guarded by the same confirmation cards. A provider that hits
 its own limit (HTTP 429) is skipped until its retry time; a bad key for hours.
 Local commands (lights, timers, lists, weather ...) never needed an LLM anyway.
 
+GROQ_MODEL and GEMINI_MODEL take a comma list: each model is a slot of its own.
+Groq's free tier allows 8000 tokens a minute per model and one Jarvis turn sends
+about 6500, so a single model managed one call a minute and a tool loop's second
+round always hit 429 (09.12.2026). Limits, slow answers and overload cool down
+only that model; the next model of the same provider takes over.
+
+A handover after a tool already changed something used to end the turn (the next
+provider would repeat it). Now the next slot gets the tools that ran, with their
+results, and is told not to repeat them. Only a turn that already spoke stops.
+
 JARVIS_FALLBACK=groq,gemini,ollama | ollama | off
 JARVIS_FALLBACK_PRIVATE  providers allowed to see private turns (default groq,ollama)
-GROQ_API_KEY · GROQ_MODEL · GEMINI_API_KEY · GEMINI_MODEL · OLLAMA_URL · OLLAMA_MODEL
+GROQ_API_KEY · GROQ_MODEL · GROQ_REASONING · GEMINI_API_KEY · GEMINI_MODEL · GEMINI_REASONING
+OLLAMA_URL · OLLAMA_MODEL · JARVIS_FALLBACK_TIMEOUT
 """
 import json
 import os
@@ -47,8 +58,8 @@ PRIVATE_GROUPS = {"mail", "calendar", "health"}
 PRIVATE_OK = {p.strip() for p in os.environ.get("JARVIS_FALLBACK_PRIVATE", "groq,ollama").lower().split(",")}
 # Groups the stand-ins cannot serve: they need Claude Code built-ins or the HA MCP server.
 UNSUPPORTED_GROUPS = {"pc", "ha_full"}
-# Tools that change something. After one of these ran, no second provider takes
-# over (it would repeat the action); after read-only tools a handover is safe.
+# Tools that change something. After one of these ran, the next provider is told
+# what already happened (_handover) so it does not do it twice.
 import policy  # noqa: E402
 import jarvis_log
 
@@ -58,20 +69,46 @@ ACTING_TOOLS = policy.acting()
 _PLAIN = str.maketrans({" ": " ", " ": " ", " ": " ", "‑": "-", "‐": "-"})
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434").strip().rstrip("/")
+# Cloud answers slower than this count as overload: Gemini Flash took 22-40 s or ended in 503 on 09.12.2026.
+TIMEOUT = float(os.environ.get("JARVIS_FALLBACK_TIMEOUT", "20"))
+
+
+def _models(var, default):
+    return [m.strip() for m in os.environ.get(var, default).split(",") if m.strip()]
+
+
+# Gemini thinks at length unless told otherwise (14-36 s for one short command, "minimal" 1-2 s);
+# gpt-oss on Groq spends most of its tokens on reasoning, and tokens are what Groq's minute limit counts.
+GEMINI_REASONING = os.environ.get("GEMINI_REASONING", "minimal").strip()
+GROQ_REASONING = os.environ.get("GROQ_REASONING", "low").strip()
 PROVIDERS = {
     "groq": dict(url="https://api.groq.com/openai/v1/chat/completions",
                  key=os.environ.get("GROQ_API_KEY", "").strip(),
-                 model=os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b").strip(), label="Groq"),
+                 models=_models("GROQ_MODEL", "openai/gpt-oss-120b,openai/gpt-oss-20b"), label="Groq"),
     "gemini": dict(url="https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
                    key=os.environ.get("GEMINI_API_KEY", "").strip(),
-                   model=os.environ.get("GEMINI_MODEL", "gemini-3.5-flash").strip(), label="Gemini"),
+                   # lite first: 0.6-1 s with tool calls, Flash 2-40 s or 503 under load (measured 09.12.2026)
+                   models=_models("GEMINI_MODEL", "gemini-3.5-flash-lite,gemini-3.5-flash"), label="Gemini"),
     "ollama": dict(url=OLLAMA_URL + "/v1/chat/completions", key="",
-                   model=os.environ.get("OLLAMA_MODEL", "qwen2.5:7b-instruct").strip(), label="Ollama"),
+                   models=_models("OLLAMA_MODEL", "qwen2.5:7b-instruct")[:1], label="Ollama"),
 }
+for _p in PROVIDERS.values():
+    _p["model"] = _p["models"][0] if _p["models"] else ""
 ORDER = [p for p in ORDER if p in PROVIDERS]
 MODEL = PROVIDERS[ORDER[0]]["model"] if ORDER else ""     # first choice, for the startup banner
 
-# name -> {"until": epoch, "why": text} while a provider is cooling down
+
+def _extra(name, model):
+    """Provider-specific request fields."""
+    if name == "gemini" and GEMINI_REASONING:
+        return {"reasoning_effort": GEMINI_REASONING}
+    if name == "groq" and GROQ_REASONING and model.startswith("openai/gpt-oss"):
+        return {"reasoning_effort": GROQ_REASONING}
+    return {}
+
+
+# "groq" (whole provider: bad key, offline) or "groq:<model>" (one model: limit, overload)
+# -> {"until": epoch, "why": text} while it is cooling down
 _COOL = {}
 _OLLAMA = {"at": 0.0, "ok": False, "why": ""}
 
@@ -105,22 +142,36 @@ def _ollama_ready(force=False):
     return ok, why
 
 
-def _ready(name):
-    """(usable now?, reason if not)"""
-    cool = _COOL.get(name)
+def _cooling(key):
+    cool = _COOL.get(key)
     if cool and cool["until"] > time.time():
-        return False, f"{cool['why']} — wieder ab {time.strftime('%H:%M', time.localtime(cool['until']))}"
+        return f"{cool['why']} — wieder ab {time.strftime('%H:%M', time.localtime(cool['until']))}"
+    return ""
+
+
+def _ready(name, model=None):
+    """(usable now?, reason if not) — for one model, or for the provider (any of its models)."""
+    why = _cooling(name)
+    if why:
+        return False, why
     if name == "ollama":
-        return _ollama_ready()
-    if not PROVIDERS[name]["key"]:
+        ok, why = _ollama_ready()
+        if not ok:
+            return ok, why
+    elif not PROVIDERS[name]["key"]:
         return False, f"kein {name.upper()}_API_KEY in .env"
+    models = [model] if model else PROVIDERS[name]["models"]
+    whys = [_cooling(f"{name}:{m}") for m in models]
+    if all(whys):
+        return False, "; ".join(f"{m}: {w}" for m, w in zip(models, whys)) if len(models) > 1 else whys[0]
     return True, ""
 
 
 def chain(groups=(), private=False):
-    """Providers to try for this turn, in order."""
+    """(provider, model) slots to try for this turn, in order."""
     private = private or bool(PRIVATE_GROUPS & set(groups or ()))
-    return [p for p in ORDER if _ready(p)[0] and (not private or p in PRIVATE_OK)]
+    return [(p, m) for p in ORDER if not private or p in PRIVATE_OK
+            for m in PROVIDERS[p]["models"] if _ready(p, m)[0]]
 
 
 def available(force=False):
@@ -130,19 +181,22 @@ def available(force=False):
 
 
 def status():
-    rows = [dict(name=p, model=PROVIDERS[p]["model"], ok=ok, why=why)
-            for p in ORDER for ok, why in [_ready(p)]]
+    rows = []
+    for p in ORDER:
+        ok, why = _ready(p)
+        model = next((m for m in PROVIDERS[p]["models"] if _ready(p, m)[0]), PROVIDERS[p]["model"])
+        rows.append(dict(name=p, model=model, models=PROVIDERS[p]["models"], ok=ok, why=why))
     first = next((r for r in rows if r["ok"]), None)
     return {"mode": MODE, "model": first["model"] if first else MODEL, "ok": bool(first),
             "why": "" if first else "; ".join(f"{r['name']}: {r['why']}" for r in rows) or "aus",
             "chain": rows}
 
 
-def _cool_down(name, seconds, why):
-    _COOL[name] = {"until": time.time() + max(30, min(seconds, 6 * 3600)), "why": why}
+def _cool_down(key, seconds, why):
+    _COOL[key] = {"until": time.time() + max(30, min(seconds, 6 * 3600)), "why": why}
     import metrics
-    metrics.counter("fallback_cooldowns_total", provider=name, why=why.split(" ", 1)[0])
-    log.warning("%s pausiert %d s: %s", name, int(_COOL[name]["until"] - time.time()), why)
+    metrics.counter("fallback_cooldowns_total", provider=key.split(":", 1)[0], why=why.split(" ", 1)[0])
+    log.warning("%s pausiert %d s: %s", key, int(_COOL[key]["until"] - time.time()), why)
 
 
 def _retry_seconds(err, body):
@@ -276,28 +330,36 @@ def _post(p, body, timeout=60):
     return urllib.request.urlopen(req, timeout=timeout)
 
 
-def _request(name, body, stream=False):
-    """POST with error classification: limits and bad keys cool the provider down."""
+def _request(name, model, body, stream=False):
+    """POST with error classification: a bad key or no network cools the provider down,
+    a limit, overload or a missing model only this model."""
     p = PROVIDERS[name]
-    model = body.pop("_model", None) or p["model"]
+    slot, who = f"{name}:{model}", f"{p['label']} {model}"
     try:
-        return _post(p, dict(body, model=model, stream=stream), timeout=120 if name == "ollama" else 60)
+        return _post(p, dict(body, model=model, stream=stream, **_extra(name, model)),
+                     timeout=120 if name == "ollama" else TIMEOUT)
     except urllib.error.HTTPError as e:
         text = e.read().decode("utf-8", "replace")[:2000]
         if e.code == 429:
-            _cool_down(name, _retry_seconds(e, text), "Limit erreicht")
-            raise ProviderError(f"{p['label']}: Limit erreicht") from None
+            _cool_down(slot, _retry_seconds(e, text), "Limit erreicht")
+            raise ProviderError(f"{who}: Limit erreicht") from None
         why = {401: "API-Key ungültig",
-               403: "Zugriff gesperrt (Cloudflare)" if "1010" in text else "Zugriff verweigert",
-               404: f"Modell {p['model']} nicht verfügbar ({name.upper()}_MODEL anpassen)"}.get(e.code)
+               403: "Zugriff gesperrt (Cloudflare)" if "1010" in text else "Zugriff verweigert"}.get(e.code)
         if why:
             _cool_down(name, 6 * 3600, why)
             raise ProviderError(f"{p['label']}: {why}") from None
+        if e.code == 404:
+            why = f"Modell {model} nicht verfügbar ({name.upper()}_MODEL anpassen)"
+            _cool_down(slot, 6 * 3600, why)
+            raise ProviderError(f"{p['label']}: {why}") from None
         detail = " ".join(text.split())[:160]
         if e.code >= 500:
-            _cool_down(name, 120, f"Serverfehler {e.code}")
-        raise ProviderError(f"{p['label']}: HTTP {e.code} {detail}") from None
+            _cool_down(slot, 120, f"Serverfehler {e.code}")
+        raise ProviderError(f"{who}: HTTP {e.code} {detail}") from None
     except (urllib.error.URLError, OSError) as e:
+        if isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError):
+            _cool_down(slot, 120, "zu langsam")
+            raise ProviderError(f"{who}: keine Antwort nach {TIMEOUT:.0f} s") from None
         _cool_down(name, 60, "nicht erreichbar")
         raise ProviderError(f"{p['label']}: nicht erreichbar ({e})") from None
 
@@ -321,21 +383,19 @@ def _stream_text(resp):
                 yield piece
 
 
-def _turn(name, messages, tools, mcp, usage, model=None):
-    """Runs the tool loop on one provider. Yields events like runtime.run_lean."""
+def _turn(name, model, messages, tools, mcp, usage):
+    """Runs the tool loop on one provider model. Yields events like runtime.run_lean."""
     body = {"messages": messages, "max_tokens": MAX_TOKENS, "temperature": 0.6}
-    if model:
-        body["_model"] = model
     if not tools:
-        resp = _request(name, body, stream=True)
+        resp = _request(name, model, body, stream=True)
         with resp:
             yield from (dict(t="delta", text=piece.translate(_PLAIN)) for piece in _stream_text(resp))
         usage["api_calls"] += 1
         return
     for rnd in range(MAX_ROUNDS + 1):
         last = rnd == MAX_ROUNDS
-        req = dict(body, tools=tools, tool_choice="none" if last else "auto")    # copy: _model is popped per request
-        with _request(name, req) as resp:
+        req = dict(body, tools=tools, tool_choice="none" if last else "auto")
+        with _request(name, model, req) as resp:
             data = json.loads(resp.read())
         usage["api_calls"] += 1
         u = data.get("usage") or {}
@@ -379,14 +439,17 @@ def run(system, prefix, message, groups=(), private=False):
     tools = tool_specs(groups)
     mcp = None
     errors = []
+    done = []         # tools that already ran this turn: (name, args, result), handed to the next slot
+    usage = dict(input_tokens=0, output_tokens=0, api_calls=0, tool_result_chars=0)   # summed over slots
     try:
-        for name in candidates:
+        for name, model in candidates:
             p = PROVIDERS[name]
-            model = p["model"]
+            if _cooling(name) or _cooling(f"{name}:{model}"):
+                continue                         # an earlier slot of this turn just cooled it down
             if name == "ollama":                 # the resource manager may pick a smaller model
                 try:
                     import resources
-                    model, why = resources.choose_ollama_model(p["model"])
+                    model, why = resources.choose_ollama_model(model)
                     if why:
                         yield dict(t="note", message=f"Ollama: {why}")
                 except Exception:  # noqa: BLE001
@@ -394,20 +457,27 @@ def run(system, prefix, message, groups=(), private=False):
             note = (NOTE if tools else NOTE_NO_TOOLS).format(label=f"{p['label']} ({model})")
             # providers that may train on prompts get no profile, no name, no notes from memory
             sys_text, pre_text = (system, prefix) if name in PRIVATE_OK else redact(system, prefix)
+            user = (pre_text + "\n\n" + message) if pre_text else message
+            if _handover(done):
+                user += "\n\n" + _handover(done)
             messages = [{"role": "system", "content": sys_text + "\n\n" + note},
-                        {"role": "user", "content": (pre_text + "\n\n" + message) if pre_text else message}]
+                        {"role": "user", "content": user}]
             if tools and mcp is None:
                 mcp = McpClient(groups)
-            usage = dict(input_tokens=0, output_tokens=0, api_calls=0, tool_result_chars=0)
-            said = False      # spoke or changed something: a second provider would repeat it
+            spoke = False     # words already reached the user: a second slot would say them again
+            pending = {}
             yield dict(t="provider", name=name, model=model, label=p["label"])
             try:
-                for ev in _turn(name, messages, tools, mcp, usage, model if model != p["model"] else None):
-                    said = said or ev.get("t") == "delta" or (
-                        ev.get("t") == "tool" and ev["name"].rsplit("__", 1)[-1] in ACTING_TOOLS)
+                for ev in _turn(name, model, messages, tools, mcp, usage):
+                    spoke = spoke or ev.get("t") == "delta"
+                    if ev.get("t") == "tool" and ev.get("phase") == "use":
+                        pending = dict(name=ev["name"].rsplit("__", 1)[-1], args=ev.get("args") or {})
+                    elif ev.get("t") == "tool" and ev.get("phase") == "result" and pending:
+                        done.append((pending["name"], pending["args"], ev.get("text") or ""))
+                        pending = {}
                     yield ev
             except (ProviderError, ValueError, KeyError, TypeError) as e:
-                if said:
+                if spoke:
                     yield dict(t="error", message=f"{p['label']} brach mitten in der Antwort ab: {e}"[:300])
                     return
                 errors.append(str(e))
@@ -419,6 +489,20 @@ def run(system, prefix, message, groups=(), private=False):
     finally:
         if mcp:
             mcp.close()
+
+
+def _handover(done):
+    """What an earlier slot already did this turn, so the next one finishes instead of repeating it."""
+    # Read results are not carried over: they may hold untrusted text (mail, web), and cut short its
+    # wrapper would no longer close. The next slot reads again if it needs to; only changes must not repeat.
+    acted = [(n, a, r) for n, a, r in done if n in ACTING_TOOLS]
+    if not acted:
+        return ""
+    lines = [f"- {n} {json.dumps(a, ensure_ascii=False)[:300]} → {' '.join(r.split())[:200] or 'ok'}"
+             for n, a, r in acted]
+    return ("(Systemhinweis: Ein anderes Modell hat diese Anfrage begonnen und wurde unterbrochen. "
+            "Diese Aktionen sind schon ausgeführt — wiederhole keine davon:\n" + "\n".join(lines) +
+            "\nErledige nur noch, was fehlt, und antworte dann kurz.)")
 
 
 def redact(system, prefix):
